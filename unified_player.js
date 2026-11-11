@@ -8,6 +8,19 @@
   if (window.__hibUnifiedPlayerOpen) return;
   const TAG='[HIB 1.0.1 core]', BRIDGE='hib-unified-v101', AUDIO='hibTestVideoPlaybackDefaults', SIZE='hibV210VideoDisplaySize';
   let active=null;
+  /* HIB 3.0.7.7 RESUME POSITION: kept HERE, in the page script, for as long as the page itself lives. Closing and reopening the player (X, then right-click again) finds the
+   * position; the tab being closed, reloaded or navigated away ends this script and with it the position, so the video is then detected again and plays from the beginning.
+   * No background messages are involved, so nothing can go missing between the player window and the store. Key = episode page address (origin + path + query). */
+  const hibResumeMap=(window.__hibResumeMap=window.__hibResumeMap||new Map());
+  const hibResumeKey=u=>{try{const x=new URL(u);return x.origin+x.pathname+x.search;}catch(_){return String(u||'');}};
+  /* HIB 3.0.7.11: the page script's map is backed by the TAB's session storage, so the position also survives a reload / navigation inside the same tab (the page script restarts then). It ends
+   * with the tab (closing the tab or the browser). One small record per episode address, newest 50 kept. */
+  const SS_KEY='hibResumePositions.v2';
+  const ssRead=()=>{try{const o=JSON.parse(sessionStorage.getItem(SS_KEY)||'{}');return o&&typeof o==='object'?o:{};}catch(_){return {};}};
+  const ssWrite=o=>{try{const k=Object.keys(o);if(k.length>50)for(const x of k.sort((a,b)=>(o[a].at||0)-(o[b].at||0)).slice(0,k.length-50))delete o[x];sessionStorage.setItem(SS_KEY,JSON.stringify(o));}catch(_){}};
+  const hibResumeGet=key=>{const m=hibResumeMap.get(key);if(m)return m;const v=ssRead()[key];return v&&Number.isFinite(v.t)?v:null;};
+  const hibResumeSet=(key,v)=>{hibResumeMap.set(key,v);if(hibResumeMap.size>100)hibResumeMap.delete(hibResumeMap.keys().next().value);const o=ssRead();o[key]={t:v.t,d:v.d,at:Date.now()};ssWrite(o);};
+  const hibResumeDel=key=>{hibResumeMap.delete(key);const o=ssRead();if(key in o){delete o[key];ssWrite(o);}};
   const clamp=(v)=>Math.min(1,Math.max(0,Number.isFinite(+v)?+v:1));
   function open(spec) {
     if (active?.shell?.isConnected) { console.warn(TAG,'ALREADY_OPEN'); return false; }
@@ -58,7 +71,9 @@
     const frame=document.createElement('iframe');frame.src=browser.runtime.getURL('hib101_player.html');frame.title='HIB unified player';frame.setAttribute('allow','autoplay; fullscreen');frame.style.cssText='display:block;width:100%;aspect-ratio:16/9;border:0;background:#000;';
     shell.append(header,frame);document.documentElement.append(shell);
     // RC104: preflight media before revealing the window; no duplicate stream request.
-    shell.style.setProperty('visibility','hidden','important');
+    /* HIB 3.0.7.8: a source reaching this point was just verified alive (right-click on a card tagged with its player type), so its window is shown AT ONCE instead of staying
+     * invisible until the first frames play (dash.js / hls.js start-up took several seconds with nothing on screen). A stream that then proves unplayable still closes the window as before. */
+    /* (every player type: the address that reaches here was verified by the scan, or is the page's own playing video) */
     let hibPreflightResolved=false;
     const hibPreflightTimer=setTimeout(()=>{if(!hibPreflightResolved&&!disposed){hibPreflightResolved=true;shell.style.removeProperty('visibility');heading.title='Preflight pending: stream is still buffering';}},10000);
     const hibPreflightSuccess=()=>{if(hibPreflightResolved)return;hibPreflightResolved=true;clearTimeout(hibPreflightTimer);shell.style.removeProperty('visibility');};
@@ -99,7 +114,7 @@
     // RC444: the subtitle lookup (hover scan) can finish AFTER the player was opened. The hover code announces that with this event; the tracks are then sent to the
     // player (it ignores tracks it already has), so subtitles that arrive late are no longer lost (hstream.moe: .ass found a few seconds after the player opened).
     window.addEventListener('hib-animeid-subtitles-ready',()=>{if(!disposed&&sourceSent)void attachSubtitles();});
-    const tryHandoff=()=>{if(disposed||sourceSent||!readySeen||!active?.audio)return;sourceSent=true;send({type:'open',url:media.href,engine,site:spec?.site||location.hostname,title:heading.textContent,audio:active.audio,destination:spec?.destination||location.href});
+    const tryHandoff=()=>{if(disposed||sourceSent||!readySeen||!active?.audio)return;sourceSent=true;{const dest=spec?.destination||location.href;const saved=hibResumeGet(hibResumeKey(dest));send({type:'open',url:media.href,engine,site:spec?.site||location.hostname,title:heading.textContent,audio:active.audio,destination:dest,resumeAt:saved&&Number.isFinite(saved.t)?saved.t:undefined});}
       try{frame.focus();frame.contentWindow&&frame.contentWindow.focus();}catch(_){}   // RC507: the keyboard belongs to the player as soon as it opens (a site's own Left/Right page keys must not get the arrows)attachSubtitles();
       if(!(spec?.subtitles?.tracks?.length)&&spec?.subtitles?.format==='ass'&&spec?.subtitles?.url){send({type:'ass-subtitle-url',url:spec.subtitles.url});}   // RC441: a track list replaces the single legacy subtitle
     };
@@ -135,7 +150,8 @@
       else if(msg.type==='aspect'&&Number(msg.width)>0&&Number(msg.height)>0&&preset==='auto'){aspect=msg.width/msg.height;place(maxWidth());}
       else if(msg.type==='wheel'&&Number.isFinite(msg.deltaY))zoom(msg.deltaY);
       else if(msg.type==='resume-pos'&&typeof msg.key==='string'&&Number.isFinite(msg.t)&&Number.isFinite(msg.d)){   // RC496: remembered by the page script (survives the iframe being removed)
-       browser.storage.local.get('hibResumePositions').then(v=>{const all=v&&v.hibResumePositions&&typeof v.hibResumePositions==='object'?v.hibResumePositions:{};all[msg.key]={t:msg.t,d:msg.d,at:Date.now()};const now=Date.now();for(const k of Object.keys(all))if(!all[k]||now-all[k].at>30*86400000)delete all[k];return browser.storage.local.set({hibResumePositions:all});}).catch(()=>{});
+       console.info('[HIB resume] page stored',msg.key,msg.t);
+       if(msg.t>=8)hibResumeSet(msg.key,{t:msg.t,d:msg.d});else hibResumeDel(msg.key);   // HIB 3.0.7.7/11: see hibResumeMap / sessionStorage
       }
       else if(msg.type==='need-fresh-source')window.dispatchEvent(new CustomEvent('hib-need-fresh-source',{detail:{source:media.href,why:String(msg.why||'')}}));   // RC486: the player's address ran out: the hover code looks for a new one
     };

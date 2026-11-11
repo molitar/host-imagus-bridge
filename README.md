@@ -9,7 +9,7 @@
 
 > **HIB works only on the sites you add** (toolbar button → Tools → Manage Sites). On every other site it does nothing: it does not read, change or collect anything from the page. HIB has no account, no analytics and sends nothing to any server of its own.
 
-**Documentation:** [Tutorial](https://github.com/molitar/host-imagus-bridge/wiki/Tutorial) (your first video, step by step, with pictures) · [User Guide](https://github.com/molitar/host-imagus-bridge/wiki/User-Guide) · [Installing a Preview Build](https://github.com/molitar/host-imagus-bridge/wiki/Installing-a-Preview-Build) · [Wiki](https://github.com/molitar/host-imagus-bridge/wiki)
+**Documentation:** [Tutorial](https://github.com/molitar/host-imagus-bridge/wiki/Tutorial) (your first video, step by step, with pictures) · [Pictures, the gallery and the player](https://github.com/molitar/host-imagus-bridge/wiki/Tutorial-Pictures-Gallery-and-Player) · [User Guide](https://github.com/molitar/host-imagus-bridge/wiki/User-Guide) · [Installing a Preview Build](https://github.com/molitar/host-imagus-bridge/wiki/Installing-a-Preview-Build) · [Wiki](https://github.com/molitar/host-imagus-bridge/wiki)
 
 ## What it is
 
@@ -17,6 +17,25 @@ Host Imagus Bridge is a Firefox add-on that works next to [Imagus Reborn](https:
 
 * **Pictures:** pages that wrap a picture behind a second page (image hosts, link shorteners, gallery pages) are resolved for you, and HIB's own gallery steps in when Imagus cannot show the picture.
 * **Videos:** hover a card, wait for the ready mark, right-click, and the **HIB player** opens on top of the page: no new tab, no ads, no leaving the list.
+
+## The Host Imagus Bridge family
+
+Three add-ons built to work together, for a better way to browse in Firefox:
+
+| Add-on | What it does |
+| --- | --- |
+| **[Imagus Reborn](https://addons.mozilla.org/firefox/addon/imagus-reborn/)** | Hover to preview pictures and videos without leaving the page. |
+| **[Update Scanner Reborn](https://addons.mozilla.org/firefox/addon/update-scanner-reborn/)** | Watches the pages you choose and tells you when they change. It can hide, ignore or block the parts of a page you do not want (adverts, tickers, pop-ups). |
+| **Host Imagus Bridge (HIB)** | Opens full-size pictures and plays videos on the sites you add. Its own player plays MP4, HLS and DASH video that Firefox's built-in player cannot play on its own, with styled subtitles, resume and keyboard control. |
+
+## What's new in 3.1.0
+
+A better gallery and a better player (details in the [CHANGELOG](CHANGELOG.md), step by step in the [Tutorial for pictures, the gallery and the player](https://github.com/molitar/host-imagus-bridge/wiki/Tutorial-Pictures-Gallery-and-Player)):
+
+* **It replaces the media gallery.** HIB's own gallery opens with a right-click on an image site, with **Previous and Next arrows**, a picture counter, and the mouse wheel to resize it like Imagus Reborn.
+* **It replaces the video player.** HIB's player handles streaming media Firefox cannot play natively. Types: HLS (.m3u8); MPEG-DASH (.mpd); fragmented MP4 streams; MP4; M4V; WebM; OGV; HEVC / H.265 (beta, through a decoder already on your computer); streams from JW Player; Video.js; Plyr; hls.js; dash.js; Shaka Player; Flowplayer; nPlayer; embedded players in frames; Reddit-hosted video; RedGIFs video. Subtitles: styled ASS / SSA; SRT; VTT.
+* **Resume survives a reload, a shorter seek lock, smarter subtitle wrapping,** and a quicker start for sites HIB already knows.
+* **Dynamic picture search:** a linked page is rendered in a background tab so pages built with scripts work too.
 
 ## What's new in 3.0.2 and 3.0.1
 
@@ -86,13 +105,13 @@ Full list: [CHANGELOG](CHANGELOG.md).
 
 ## Screenshots
 
-*All screenshots use a made-up demo library and generated clips; no real site or personal data is shown.*
+*Screenshots show HIB on example pages.*
 
 | | |
 |---|---|
-| ![Styled subtitles](screenshots/player-styled-subtitles.png) | ![Hover ready mark](screenshots/hover-ready-tag.png) |
-| ![Toolbar popup](screenshots/toolbar-popup.png) | ![Manage Sites](screenshots/manage-sites.png) |
-| ![Tools](screenshots/tools.png) | ![Restore Settings](screenshots/restore-settings.png) |
+| ![The HIB gallery with Previous and Next arrows](screenshots/3.1-gallery.png) | ![The HIB player with its full controls](screenshots/3.1-player-controls.png) |
+| ![Hover: HIB locates the stream](screenshots/3.1-hover-locating-stream.png) | ![Video scan switched on](screenshots/3.1-video-scan-on.png) |
+| ![An image site added](screenshots/3.1-image-site-added.png) | ![The gallery floating over the page](screenshots/3.1-gallery-over-page.png) |
 
 ## Installation
 

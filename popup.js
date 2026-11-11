@@ -542,8 +542,31 @@
         format.title='Discovered via '+discovered[site].method+' on '+discovered[site].verifiedAt;
         row.appendChild(format);
       }
+      // Same per-site quality map used by the player itself. A player change
+      // is reflected the next time this site-settings screen is opened.
+      const qualityKey='hibVideoQualityBySite';
+      const q=document.createElement('select');
+      q.className='hibSiteQuality';
+      q.setAttribute('aria-label','Preferred video resolution for '+site);
+      q.title='Saved resolution for this site; player changes are saved automatically';
+      for(const [value,text] of [['','Global default'],['highest','Best'],['auto','Auto'],['2160','4K / 2160p'],['1440','1440p'],['1080','1080p'],['720','720p'],['480','480p'],['360','360p'],['240','240p']]){
+       const opt=document.createElement('option');opt.value=value;opt.textContent=text;q.appendChild(opt);
+      }
+      try{const data=await browser.storage.local.get(qualityKey);q.value=data[qualityKey]?.[site]||'';}catch(_){q.value='';}
+      q.addEventListener('change',async()=>{
+       const desired=q.value;q.disabled=true;
+       try{
+        const current=await browser.storage.local.get(qualityKey);
+        const mapped={...(current[qualityKey]||{})};
+        if(desired)mapped[site]=desired;else delete mapped[site];
+        await browser.storage.local.set({[qualityKey]:mapped});
+        sitesMessage.textContent=site+': '+(desired||'global default')+' resolution saved.';
+       }catch(e){sitesMessage.textContent='Resolution save failed: '+String(e);}
+       finally{q.disabled=false;}
+      });
       row.appendChild(name);
       row.appendChild(modeSelect);
+      row.appendChild(q);
       row.appendChild(remove);
       sitesList.appendChild(row);
     }
@@ -800,7 +823,7 @@
     const a=saved[audioKey]||{};
     audioSlider.value=String(Math.round(100*(Number.isFinite(a.volume)?Math.min(1,Math.max(0,a.volume)):1)));
     audioMuted.checked=typeof a.muted==='boolean'?a.muted:false;
-    quality.value=saved[qualityKey]==='auto'?'auto':'highest';
+    quality.value=['highest','auto','2160','1440','1080','720','480','360','240'].includes(saved[qualityKey])?saved[qualityKey]:'highest';
   }catch(_){}
   const saveAudio=()=>{audioLevel.textContent=audioSlider.value+'%';
     browser.storage.local.set({[audioKey]:{volume:Number(audioSlider.value)/100,muted:audioMuted.checked}}).catch(()=>{

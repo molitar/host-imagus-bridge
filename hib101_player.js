@@ -9,7 +9,7 @@
  *     RC479-RC503              fullCacheStart(): ONE full local copy of the video in memory (2 MB pieces, follows the playhead, yields to the player, no '.mp4' needed in the address).
  *     RC489 / hib_mp4fix.js    repairs a file index that lists almost no sync samples (hentaisea) so jumps are fast; the copy also keeps the audio track (all chunk tables shift).
  *     RC485-RC489              partial copies serve jumps before the copy is complete (only for files whose index was repaired).
- *     RC500/RC505              SEEK LOCK (setSeekLock): slider + Left/Right wait until the copy is complete, at most 45 s (25 s without progress). Play waits for the first 'canplay'.
+ *     RC500/RC505              SEEK LOCK (setSeekLock): slider + Left/Right wait until at least 20 s of the video are cached ahead of the playhead (3.0.7.20; the copy need not be complete), or the copy is complete. Play waits for the first 'canplay'.
  *     RC473/RC486/RC488        stall watchdog (reviveDirect), fresh address on refusal / expiry / start stall (needFresh, replaceSource), probes after a long pause or a stall.
  *   Controls
  *     RC478/RC481/RC502        buffered / cached bands on the seek bar (paintBuffer), '+Ns' / 'cache N%' / 'cached' label.
@@ -122,7 +122,7 @@ function playSafely(){return video.play().catch(e=>{if(e?.name==='AbortError'){s
  * A press on Play / the toggle starts at once (toggle() calls playSafely directly) and ends the gate. A new source or stop() ends it too.
  * While waiting the status line shows "Buffering before play...". */
 let gateTimer=null;
-function targetLead(){const d=video.duration;return Math.min(20,Math.max(3,Number.isFinite(d)&&d>0?d*0.15:8));}
+function targetLead(){const d=video.duration,t=video.currentTime||0;return Number.isFinite(d)&&d>0?Math.min(20,Math.max(0,d-t)):20;}
 function bufferedAheadSec(){const t=video.currentTime||0;for(let i=0;i<video.buffered.length;i++){const a=video.buffered.start(i),b=video.buffered.end(i);if(a<=t+2&&b>=t)return b-Math.max(t,a);   /* RC457: the first range of some files starts a moment after 0 (it used to count as 'nothing buffered' and held the start gate for 45 s) */}return 0;}
 function clearGate(){if(gateTimer){clearInterval(gateTimer);gateTimer=null;}}
 function playWhenBuffered(){
@@ -134,7 +134,7 @@ function playWhenBuffered(){
   if(!started||!video.paused){clearGate();return;}                         // user pressed play, or the session ended
   const lead=bufferedAheadSec(),d=video.duration,waited=Date.now()-began;
   const full=Number.isFinite(d)&&d>0&&video.buffered.length&&video.buffered.end(video.buffered.length-1)>=d-0.5;
-  if(lead>=targetLead()||full||(waited>20000&&lead>=1.5)||waited>45000){
+  if(lead>=targetLead()||full){
    clearGate();trace('START_GATE_OPEN',{lead:Math.round(lead*10)/10,waitedMs:waited,full});
    if(/^Buffering/.test(message.textContent))message.textContent='';   // the gate is open: playback starts now, the wait message must go
    void playSafely();
@@ -215,15 +215,135 @@ const capAdopted=new WeakSet();
 // places the caption layer just above the control bar and sizes its text
 function capLayout(){try{const h=$('controls').offsetHeight||42;capLayer.style.bottom=(h+8)+'px';const px=Math.round(Math.max(16,Math.min(140,innerHeight*captionScale/100)));capLayer.style.fontSize=px+'px';capLayer.style.lineHeight='1.25';capLayer.style.fontFamily='Arial,sans-serif';}catch(_){}}
 // draws the active subtitle cues into the HIB caption layer (its bottom edge sits above the control bar)
+/* HIB SMART TEXT WRAP:
+ * Repair orphaned middle lines in plain-text subtitles.
+ * Preserve speakers, lyrics, markup, ASS/SSA and cue timing.
+ */
+/* HIB 3.0.7.2 CAPTION WRAP (plain text subtitles only - styled ASS subtitles are drawn by hibAssSubtitles and are not touched):
+ * - The WIDTH is fixed: the box may use up to 92% of the player whatever the font size. A- / A+ change the font size only.
+ * - Hard line breaks that the subtitle file put in only to fit a small screen are joined back into flowing text, then wrapped here to that width
+ *   (dialogue dashes, speaker labels, [sound] notes and lyric marks still start a new line).
+ * - The wrapped lines are balanced (equal-looking lines, no one-word last line) and written with explicit breaks, so the result does not depend on the
+ *   browser's own wrapping (text-wrap:balance narrowed the box to about 40% of the video and produced 5-8 line subtitles). */
+const hibCapCtx=document.createElement('canvas').getContext('2d');
+const hibCapCjk=/[⺀-鿿가-힯豈-﫿＀-￯　-〿]/;
+const hibCapNoStart=/^[、。，．,.!?！？：；:;)\]）］｝」』】〉》〕…‥ー・゛゜ゝゞヽヾ々ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮ%]/;
+function hibCapTokens(text){
+ const raw=text.match(/[⺀-鿿가-힯豈-﫿＀-￯　-〿]|[^\s⺀-鿿가-힯豈-﫿＀-￯　-〿]+|\s+/g)||[];
+ const out=[];
+ for(const t of raw){
+  if(/^\s+$/.test(t)){out.push({t:' ',space:true});continue;}
+  if(out.length&&!out[out.length-1].space&&t.length===1&&hibCapCjk.test(t)&&hibCapNoStart.test(t)){out[out.length-1].t+=t;continue;}   // no line may start with a closing mark
+  out.push({t,space:false});
+ }
+ return out;
+}
+function hibCapGreedy(tokens,W,m){
+ const lines=[];let cur='';
+ const push=()=>{if(cur.trim())lines.push(cur.trim());cur='';};
+ for(const k of tokens){
+  if(k.space){if(cur)cur+=' ';continue;}
+  const test=cur+k.t;
+  if(cur&&m(test.trimEnd())>W){push();cur=k.t;}else cur=test;
+ }
+ push();return lines;
+}
+/* wraps one paragraph to at most W pixels, then narrows W as far as it can without adding a line, so the lines come out even */
+function hibCapWrap(text,W,m){
+ const tokens=hibCapTokens(text);if(!tokens.length)return [];
+ const first=hibCapGreedy(tokens,W,m);
+ if(first.length<2)return first;
+ let lo=0,hi=W;for(const k of tokens)if(!k.space)lo=Math.max(lo,Math.min(W,m(k.t)));
+ let best=first;
+ for(let i=0;i<14&&hi-lo>2;i++){const mid=(lo+hi)/2;const r=hibCapGreedy(tokens,mid,m);if(r.length<=first.length){best=r;hi=mid;}else lo=mid;}
+ return best;
+}
+function hibCapParagraphs(raw){
+ const lines=String(raw||'').split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
+ const paras=[];
+ for(const l of lines){
+  const startsNew=/^[-–—♪♫\[(（【]/.test(l)||/^[A-Z][A-Za-z0-9 .'’]{0,18}:\s/.test(l);
+  if(!paras.length||startsNew||/[♪♫]$/.test(paras[paras.length-1]))paras.push(l);
+  else{const prev=paras[paras.length-1];paras[paras.length-1]=prev+((hibCapCjk.test(prev.slice(-1))||hibCapCjk.test(l[0]))?'':' ')+l;}
+ }
+ return paras;
+}
+function hibCapPlainText(cue,fragment,widthPx,fontPx){
+ if(fragment.querySelector('*'))return null;                           // styled (italic / colour / voice) cue: left to the browser
+ const raw=fragment.textContent||String(cue.text||'');
+ try{
+  hibCapCtx.font=fontPx+'px Arial,sans-serif';
+  const m=s=>hibCapCtx.measureText(s).width;
+  const out=[];for(const p of hibCapParagraphs(raw))out.push(...hibCapWrap(p,widthPx,m));
+  return out.length?out.join('\n'):null;
+ }catch(_){return null;}
+}
+/* HIB 3.0.7.5 ONE LANGUAGE INSIDE A MIXED TRACK: some subtitle files carry two languages in the SAME track (a Japanese cue, a duplicate of it, and the English cue all active
+ * at the same time). When a track really mixes CJK and Latin-script cues, only the cues in the wanted language are drawn (the selected track's language, else the
+ * Subtitle language setting, default English), and identical cues are drawn once. A track that holds only one script is never filtered. */
+const hibCapScriptOf=t=>{let c=0,l=0;for(const ch of String(t||'').replace(/<[^>]+>/g,'')){if(hibCapCjk.test(ch))c++;else if(/[A-Za-zÀ-ɏ]/.test(ch))l++;}return c>l?'cjk':(l>0?'latin':'other');};
+const hibCapMixed=new WeakMap();
+function hibCapTrackIsMixed(tr){
+ try{
+  const cues=tr.cues;if(!cues||!cues.length)return false;
+  const hit=hibCapMixed.get(tr);if(hit&&hit.n===cues.length)return hit.mixed;
+  let cjk=0,latin=0;for(let i=0;i<cues.length;i++){const k=hibCapScriptOf(cues[i].text);if(k==='cjk')cjk++;else if(k==='latin')latin++;}
+  const mixed=cjk>=3&&latin>=3;hibCapMixed.set(tr,{n:cues.length,mixed});return mixed;
+ }catch(_){return false;}
+}
+const hibCapCjkLang=/^(ja|jp|jpn|japanese|zh|chi|zho|chinese|ko|kor|korean)/i;
+function hibCapWantedScript(){
+ let lang='',alt=false;
+ try{const cid=String(subCurrent||'');alt=/\|alt$/.test(cid);const cur=subTracks.find(t=>t.id===cid.replace(/\|alt$/,''));lang=String((cur&&cur.lang)||'');}catch(_){}
+ if(!lang){try{lang=String(subPrefLang||'en');}catch(_){lang='en';}}
+ if(/^(auto|off)$/i.test(lang))lang='en';
+ const primary=hibCapCjkLang.test(lang)?'cjk':'latin';
+ return alt?(primary==='cjk'?'latin':'cjk'):primary;   // 3.0.7.8: the '|alt' choice in the selector is the OTHER language of a track that carries two
+}
+/* HIB 3.0.7.8: a subtitle file that carries two languages (CJK + Latin cues) is listed in the selector TWICE: once per language. Returns null when it is not mixed. */
+function hibCapVttMixed(text){
+ try{
+  let cjk=0,latin=0,kana=false,hangul=false;
+  for(const block of String(text||'').split(/\r?\n\r?\n/)){
+   const lines=block.split(/\r?\n/);const i=lines.findIndex(l=>l.includes('-->'));if(i<0)continue;
+   const payload=lines.slice(i+1).join(' ');const k=hibCapScriptOf(payload);
+   if(k==='cjk'){cjk++;if(/[぀-ヿ]/.test(payload))kana=true;if(/[가-힯]/.test(payload))hangul=true;}else if(k==='latin')latin++;
+  }
+  return cjk>=3&&latin>=3?{cjkName:kana?'Japanese':hangul?'Korean':'Chinese'}:null;
+ }catch(_){return null;}
+}
+function hibCapActiveCues(tr){
+ let cues=[...(tr.activeCues||[])];
+ if(cues.length>1||hibCapTrackIsMixed(tr)){
+  if(hibCapTrackIsMixed(tr)){const want=hibCapWantedScript();cues=cues.filter(c=>hibCapScriptOf(c.text)===want);}
+  const seen=new Set();cues=cues.filter(c=>{const k=String(c.text||'').replace(/\s+/g,' ').trim();if(seen.has(k))return false;seen.add(k);return true;});
+ }
+ return cues;
+}
 function capRender(){
  try{
   const frag=document.createDocumentFragment();
-  for(const tr of video.textTracks||[]){
-   if(!capAdopted.has(tr)||tr.mode==='disabled')continue;
-   for(const c of tr.activeCues||[]){
+  /* HIB 3.0.7.4: ONE language at a time. When HIB's own subtitle selector is in charge (it lists the available languages), only the track it attached - the one chosen
+   * in the selector - is drawn; any other text track the stream or page carries (e.g. a Japanese track beside the English one) is ignored, and 'Subtitles off' / a styled
+   * ASS choice draws no text track at all. With no selector (native tracks only) a single track is drawn, English first. */
+  let managed=false;try{managed=subTracks.length>0;}catch(_){}
+  const own=video.querySelector('track[data-hib]');const ownTrack=own&&own.track||null;
+  let drawn=[...(video.textTracks||[])].filter(tr=>capAdopted.has(tr)&&tr.mode!=='disabled');
+  if(managed)drawn=drawn.filter(tr=>tr===ownTrack);
+  else if(drawn.length>1)drawn=[drawn.find(tr=>/^en/i.test(tr.language||''))||drawn[0]];
+  for(const tr of drawn){
+   for(const c of hibCapActiveCues(tr)){
+    /* HIB 3.0.7.1/3.0.7.2: the caption line was capped at 42ch (about 60% of the video at the usual size, so a long cue wrapped into 6-8 lines). It may now use the whole caption layer (92% of the player: the layer has 4% padding each side); text-wrap:balance still keeps wrapped lines even. */
     /* RC511: the row is FULL WIDTH and centred. Sized to its own content (fit-content) Firefox measured the row from the FIRST line only, so a two-line cue wrapped into three ('houses.' alone on a third line); a full-width row wraps only when a line really is wider than the screen. */
-    const line=document.createElement('div');line.style.cssText='display:inline;max-width:100%;color:rgba(255,255,255,.97);background:rgba(0,0,0,.45);padding:.02em .3em;-webkit-box-decoration-break:clone;box-decoration-break:clone;text-shadow:0 1px 2px rgba(0,0,0,.95),0 0 1px #000;white-space:pre-line;overflow-wrap:anywhere;';
-    try{line.appendChild(c.getCueAsHTML());}catch(_){line.textContent=String(c.text||'').replace(/<[^>]+>/g,'');}
+    const line=document.createElement('div');line.style.cssText='display:block;width:100%;box-sizing:border-box;text-align:center;color:rgba(255,255,255,.97);background:rgba(0,0,0,.45);padding:.02em .3em;-webkit-box-decoration-break:clone;box-decoration-break:clone;text-shadow:0 1px 2px rgba(0,0,0,.95),0 0 1px #000;white-space:pre-line;overflow-wrap:anywhere;';
+    try{
+      const fragment=c.getCueAsHTML();
+      const fontPx=parseFloat(capLayer.style.fontSize)||24;
+      const avail=Math.max(200,capLayer.clientWidth*0.92-fontPx*0.6);   // fixed share of the player: the font size never changes the width
+      const wrapped=hibCapPlainText(c,fragment,avail,fontPx);
+      if(wrapped!==null){line.textContent=wrapped;line.style.whiteSpace='pre';}   /* HIB 3.0.7.3: the box itself is a FIXED width (the whole caption layer) for every cue and every font size; only the text inside it changes */
+      else line.appendChild(fragment);
+     }catch(_){line.textContent=String(c.text||'').replace(/<[^>]+>/g,'');}
     const row=document.createElement('div');row.style.cssText='width:100%;max-width:100%;margin:2px 0;text-align:center;';row.appendChild(line);frag.appendChild(row);
    }
   }
@@ -300,18 +420,24 @@ function subTrackLabel(tr){
 function rebuildSubSelect(){
  subSel.replaceChildren();
  const off=document.createElement('option');off.value='off';off.textContent='Subtitles off';subSel.append(off);
- for(const tr of subTracks){const o=document.createElement('option');o.value=tr.id;o.textContent=subTrackLabel(tr);subSel.append(o);}
+ for(const tr of subTracks){
+  const o=document.createElement('option');o.value=tr.id;o.textContent=subTrackLabel(tr);subSel.append(o);
+  if(tr.mixed){const primaryCjk=hibCapCjkLang.test(String(tr.lang||subPrefLang||'en'));const a2=document.createElement('option');a2.value=tr.id+'|alt';a2.textContent=primaryCjk?'English':tr.mixed.cjkName;subSel.append(a2);}   // HIB 3.0.7.8: the other language inside the same file
+ }
  subSel.value=subCurrent;subSel.hidden=!subTracks.length;
  if(subTracks.length){captions.hidden=false;captions.disabled=false;}
 }
 function clearSubtitleDisplay(){
+ try{subTracks.forEach(t=>{t.__attachedId=null;});}catch(_){}
  const old=video.querySelector('track[data-hib]');old?.remove();
  try{window.hibAssSubtitles?.clear?.();}catch(_){}
 }
 async function applySubTrack(id){
  subCurrent=id;subSel.value=id;
  if(id==='off'){clearSubtitleDisplay();return;}
- const tr=subTracks.find(x=>x.id===id);if(!tr)return;
+ const baseId=String(id).replace(/\|alt$/,'');
+ const tr=subTracks.find(x=>x.id===baseId);if(!tr)return;
+ if(id!==baseId&&video.querySelector('track[data-hib]')&&tr.__attachedId===tr.id){capRender();return;}   // same file, other language: nothing to reload
  try{
   if(tr.kind==='ass'||tr.format==='ass'){
    const u=new URL(tr.url);if(u.protocol!=='https:')throw Error('Invalid ASS URL');
@@ -327,7 +453,8 @@ async function applySubTrack(id){
    if(!/^WEBVTT(?:\s|$)/.test(text))throw Error('Subtitle response is not WebVTT');
    if(subCurrent!==id)return;
    clearSubtitleDisplay();
-   attachDirectVtt(text,subTrackLabel(tr));
+   attachDirectVtt(text,subTrackLabel(tr));tr.__attachedId=tr.id;
+   if(tr.mixed===undefined){tr.mixed=hibCapVttMixed(text);if(tr.mixed)rebuildSubSelect();}   // text that arrived with the track / was fetched just now
   }
  }catch(e){console.warn('[HIB 1.0.1 caption]','SUBTITLE_TRACK_FAILED',String(e));send('error',{code:'SUBTITLE_FETCH',detail:String(e)});}
 }
@@ -349,7 +476,7 @@ async function probeSubTrack(tr){
    const text=String(await r.text()).replace(/^﻿/,'');
    if(tr.kind==='ass'||tr.format==='ass')return /^\s*\[Script Info\]/i.test(text);
    if(!/^WEBVTT(?:\s|$)/.test(text))return false;
-   tr.text=text;return true;
+   tr.text=text;tr.mixed=hibCapVttMixed(text);return true;
   }finally{clearTimeout(timer);}
  }catch(_){return false;}
 }
@@ -361,7 +488,7 @@ function registerSubTracks(list){
   if(raw.url&&subTracks.some(t=>t.url===raw.url)||fresh.some(t=>t.url&&t.url===raw.url))continue;
   const text=typeof raw.text==='string'?raw.text:undefined;
   const lang=raw.lang||subLangFromName(raw.language,raw.name,raw.label,raw.url)||null;
-  fresh.push({id:'t'+(++subSeq),kind:raw.kind||(/\.ass(?:$|[?#])/i.test(String(raw.url||''))?'ass':'vtt'),format:raw.format,url:raw.url,text,label:raw.label||raw.name||'Subtitles',lang,latin:raw.latin});
+  fresh.push({id:'t'+(++subSeq),kind:raw.kind||(/\.ass(?:$|[?#])/i.test(String(raw.url||''))?'ass':'vtt'),format:raw.format,url:raw.url,text,label:raw.label||raw.name||'Subtitles',lang,latin:raw.latin,mixed:(text&&!/^\s*\[Script Info\]/i.test(text))?hibCapVttMixed(text):undefined});
  }
  Promise.all(fresh.map(async tr=>((typeof tr.text==='string'||tr.kind==='ass'&&!tr.url)?true:await probeSubTrack(tr)))).then(ok=>{
   fresh.forEach((tr,i)=>{if(ok[i])subTracks.push(tr);});
@@ -452,7 +579,11 @@ async function rc355TryHevcFallback(){
 function start(url,selected){
  trace('START_REQUEST',{url,selected});
  if(started)return;started=true;recoveryAttempts=0;hlsParsingFailures=0;invalidKeyResponse=false;clearRecovery();engine=selected;lastSource={url,selected};
- if(selected==='html5'){console.info('[HIB 1.0.1 caption]','DIRECT_VIDEO_NO_EXTERNAL_TRACK_IN_SOURCE_CONTRACT',new URL(url).hostname);video.src=url;playWhenBuffered();return;}
+ /* HIB 3.0.7.11 RESUME FIRST: a saved position is handed to the engine as its START position, so the engine fetches and buffers AT that position and the start gate opens when the data
+  * there is ready. Before, every engine loaded from 0:00, played, and only then jumped to the saved position (the first stretch of caching was wasted). */
+ const rs=(Number.isFinite(resumeTarget)&&resumeTarget>=8)?resumeTarget:0;
+ if(rs>0)trace('RESUME_START_POSITION',{engine:selected,t:rs});
+ if(selected==='html5'){console.info('[HIB 1.0.1 caption]','DIRECT_VIDEO_NO_EXTERNAL_TRACK_IN_SOURCE_CONTRACT',new URL(url).hostname);if(rs>0)video.addEventListener('loadedmetadata',()=>{try{if(!Number.isFinite(video.duration)||rs<video.duration-20)video.currentTime=rs;}catch(_){}},{once:true});video.addEventListener('loadedmetadata',()=>{if(!fcStarted&&!fcActive)void fullCacheStart(url);},{once:true});video.src=url;playWhenBuffered();return;}
  if(selected==='dash'){
   if(typeof dashjs==='undefined'||typeof dashjs.MediaPlayer!=='function'){
    started=false;status('NO_DASH','DASH engine unavailable');send('error',{code:'NO_DASH'});return;
@@ -460,7 +591,7 @@ function start(url,selected){
   try{
    dash=dashjs.MediaPlayer().create();
    const E=dashjs.MediaPlayer.events;
-   dash.on(E.STREAM_INITIALIZED,()=>{trace('DASH_STREAM_INITIALIZED');status('DASH_READY');playWhenBuffered();});
+   dash.on(E.STREAM_INITIALIZED,()=>{trace('DASH_STREAM_INITIALIZED');status('DASH_READY');hibLoadDashLevels();playWhenBuffered();});
    dash.on(E.ERROR,e=>{trace('DASH_ERROR',{error:String(e?.error?.message||e?.event?.message||e?.error?.code||'DASH_ERROR')});traceFailure('DASH_ERROR');const detail=String(e?.error?.message||e?.event?.message||e?.error?.code||'DASH_ERROR');status('DASH_ERROR',detail);send('error',{code:'DASH_ERROR',detail});if(/pars|manifest|load/i.test(detail))needFresh('dash '+detail,true);   /* 3.0.1: some streaming sites hand out several mirror hosts and one of them answers with a web page instead of the manifest: scan again, the page picks another host */});
    for(const [key,eventName] of Object.entries(E)){
     if(!/ERROR|FRAGMENT|MANIFEST|BUFFER|QUALITY|PLAYBACK/.test(key)||key==='ERROR')continue;
@@ -469,7 +600,7 @@ function start(url,selected){
    // RC474: keep what was already played (seeking back reuses it instead of fetching again; dash.js keeps only 20 s behind the playhead by default) and buffer further ahead, like the HLS path does
    try{dash.updateSettings({streaming:{buffer:{bufferToKeep:1800,bufferPruningInterval:60,bufferTimeAtTopQuality:120,bufferTimeAtTopQualityLongForm:180}}});}catch(e){trace('DASH_SETTINGS_FAILED',{error:String(e)});}
    try{dash.on(E.FRAGMENT_LOADING_COMPLETED,e=>{const rq=e&&e.request;if(!rq||rq.type!=='MediaSegment'||!rq.url)return;pfJudge(rq);pfLastSeg.set(String(rq.mediaType||'x'),rq.url);if(Number.isFinite(rq.startTime)&&rq.duration>0)pfDashInfo[String(rq.mediaType||'x')]={url:rq.url,start:rq.startTime,dur:rq.duration};pfTick();});}catch(_){}   // RC479
-   dash.initialize(video,url,false);
+   dash.initialize(video,url,false,rs>0?rs:undefined);   // 4th argument: the start position (seconds)
    status('DASH_LOADING','Loading DASH manifest…');
   }catch(e){started=false;status('DASH_INIT_FAILED',String(e));send('error',{code:'DASH_INIT_FAILED',detail:String(e)});}
   return;
@@ -518,7 +649,7 @@ function start(url,selected){
     return super.load(context,config,wrapped);
    }
   }
-  hls=new Hls({enableWorker:false,loader:HIBKeyIntegrityLoader,maxBufferLength:120,maxMaxBufferLength:180,maxBufferSize:120*1000*1000,backBufferLength:3600});   // RC456: keep already played data (seeking back reuses it instead of fetching again)
+  hls=new Hls({enableWorker:false,loader:HIBKeyIntegrityLoader,maxBufferLength:120,maxMaxBufferLength:180,maxBufferSize:120*1000*1000,backBufferLength:3600,startPosition:rs>0?rs:-1});   // RC456: keep already played data (seeking back reuses it instead of fetching again)
   hls.on(Hls.Events.KEY_LOADED,(_evt,data)=>{
    const key=data?.frag?.decryptdata?.key;
    trace('HLS_KEY_LOADED',{keyLength:key?.byteLength??key?.length??null,validAES128Length:(key?.byteLength??key?.length)===16});
@@ -534,6 +665,7 @@ function start(url,selected){
   hls.on(Hls.Events.MEDIA_ATTACHED,()=>{trace('HLS_MEDIA_ATTACHED');hibPrepareHlsSource(url).then(u=>{if(hls)hls.loadSource(u);});});
   hls.on(Hls.Events.MANIFEST_PARSED,()=>{
    if(directVtt && hls)hls.subtitleTrack=-1;
+   hibApplyHlsQuality();
    playWhenBuffered();
   });
   hls.on(Hls.Events.MANIFEST_PARSED,(_event,data)=>{
@@ -631,14 +763,13 @@ window.addEventListener('message',e=>{
  if(d.type!=='open'||started)return;
  let url;try{url=new URL(d.url);}catch(_){send('error',{code:'INVALID_URL'});return;}
  if(url.protocol!=='https:'||!['hls','html5','dash'].includes(d.engine)){send('error',{code:'UNSUPPORTED_SOURCE'});return;}
- resumeUrl=url.href;resumeDone=false;
- useAudio(d.audio);sniffEngine(url.href,d.engine).then(e=>start(url.href,e));
+ resumeUrl=(typeof d.destination==='string'&&/^https?:\/\//i.test(d.destination))?d.destination:url.href;resumeDone=true;if(Number.isFinite(d.resumeAt)&&d.resumeAt>=8)resumeTarget=d.resumeAt;   /* HIB 3.0.7.7: the page script hands over the saved position */ try{trace('RESUME_OPEN',{key:resumeId(resumeUrl),resumeAt:Number.isFinite(d.resumeAt)?d.resumeAt:null,dest:typeof d.destination==='string'?d.destination.slice(0,120):null});console.info('[HIB resume] open',resumeId(resumeUrl),'saved:',d.resumeAt);}catch(_){}    // HIB 3.0.7.2: keyed by the episode PAGE, not the stream address (which changes every time)
+ useAudio(d.audio);hibQualityLoad(d.destination||d.site||url.href).then(()=>sniffEngine(url.href,d.engine)).then(e=>start(url.href,e));
 });
 /* RC449: RESUME. The play position is saved (per episode address without its query string) every few seconds and when the player closes, and
  * restored when the same video is opened again, so closing the player and coming back continues where it stopped. Nothing but the position is kept. */
-const RESUME_KEY='hibResumePositions';
 let resumeUrl='',resumeDone=true,resumeSaved=0;
-const resumeId=u=>{try{const x=new URL(u);return x.origin+x.pathname;}catch(_){return u;}};
+const resumeId=u=>{try{const x=new URL(u);return x.origin+x.pathname+x.search;}catch(_){return u;}};
 // stores the playback position (also sent to the page script, which writes it reliably)
 function saveResume(force){
  if(!resumeUrl||!started)return;
@@ -649,15 +780,20 @@ function saveResume(force){
  const id=resumeId(resumeUrl);
  /* RC496: the position is ALSO sent to the page (hib-resume), whose script outlives this iframe and writes it to the store: a write started while the iframe is being removed
   * (pressing X) can be lost, which made the last position vanish. A position under 8 s never erases a saved one (closing at once must not forget where the video was). */
- if(t>=8&&t<=d-20)send('resume-pos',{key:id,t:Math.round(t*10)/10,d:Math.round(d)});
+ /* HIB 3.0.7.2: the position is kept by the background page for as long as the tab's cached page lives (see hib_rc306_tab_cache.js). Watched to the end = forgotten. */
+ if(t>d-20){send('resume-pos',{key:id,t:0,d:Math.round(d)});return;}
  if(t<8)return;
- browser.storage.local.get(RESUME_KEY).then(v=>{
-  const all=v&&v[RESUME_KEY]&&typeof v[RESUME_KEY]==='object'?v[RESUME_KEY]:{};
-  if(t>d-20)delete all[id];else all[id]={t:Math.round(t*10)/10,d:Math.round(d),at:Date.now()};
-  const now=Date.now();for(const k of Object.keys(all))if(!all[k]||now-all[k].at>30*86400000)delete all[k];
-  const ks=Object.keys(all);if(ks.length>300)for(const k of ks.sort((x,y)=>all[x].at-all[y].at).slice(0,ks.length-300))delete all[k];
-  return browser.storage.local.set({[RESUME_KEY]:all});
- }).catch(()=>{});
+ send('resume-pos',{key:id,t:Math.round(t*10)/10,d:Math.round(d)});
+ if(!window.__hibResumeLogAt||Date.now()-window.__hibResumeLogAt>20000){window.__hibResumeLogAt=Date.now();try{trace('RESUME_SAVE',{key:id,t:Math.round(t),force:!!force});console.info('[HIB resume] save',id,Math.round(t));}catch(_){}}
+}
+// Explicit user seek to the start is a new resume decision, not a shutdown
+// before 8 seconds. Clear the old position in both persistent writers.
+function clearResumeAtStart(){
+ if(!resumeUrl)return;
+ const id=resumeId(resumeUrl);
+ resumeTarget=null;resumeDone=true;resumeSaved=0;resumeGuardTarget=null;
+ send('resume-pos',{key:id,t:0,d:Number.isFinite(video.duration)?video.duration:0});
+ trace('USER_RESTART_FROM_ZERO',{key:id});
 }
 video.addEventListener('timeupdate',()=>saveResume(false));
 video.addEventListener('pause',()=>saveResume(true));
@@ -665,27 +801,37 @@ window.addEventListener('pagehide',()=>saveResume(true));
 /* RC457: RESUME is applied only once the video is really PLAYING from the start (never while the start gate waits or while the first data is loading), and it is
  * abandoned (back to 0:00, playback continues) when the seek does not complete within 8 s, so an address that cannot seek can never hold the player on 'Buffering'. */
 let resumeTarget=null;
-video.addEventListener('loadedmetadata',()=>{
- if(resumeDone||!resumeUrl)return;resumeDone=true;
- const id=resumeId(resumeUrl);
- browser.storage.local.get(RESUME_KEY).then(v=>{
-  const r=v&&v[RESUME_KEY]&&v[RESUME_KEY][id];
-  if(r&&Number.isFinite(r.t)&&r.t>=8&&Number.isFinite(video.duration)&&r.t<video.duration-20)resumeTarget=r.t;
- }).catch(()=>{});
-});
+let resumeGuardTarget=null,resumeGuardUntil=0,resumeGuardTries=0;
 video.addEventListener('playing',()=>{
  if(resumeTarget===null)return;
  const t=resumeTarget;resumeTarget=null;
- if(video.currentTime>3)return;                // the user already moved on
+ try{trace('RESUME_PLAYING',{target:t,currentTime:video.currentTime,duration:video.duration});}catch(_){}
+ if(Math.abs(video.currentTime-t)<=6){status('RESUMED','Resumed at '+stamp(t));resumeGuardTarget=t;resumeGuardUntil=Date.now()+8000;resumeGuardTries=0;return;}   // HIB 3.0.7.11: the engine started AT the saved position
+ if(video.currentTime>15)return;                // the user already moved on (HIB 3.0.7.11: was 3 s; a slow start must not cancel the resume)
+ if(Number.isFinite(video.duration)&&t>=video.duration-20)return;   // nothing worth resuming
  let done=false;
  const fin=()=>{done=true;video.removeEventListener('seeked',fin);};
- video.addEventListener('seeked',()=>{if(!done){fin();status('RESUMED','Resumed at '+stamp(t));}},{once:true});
+ video.addEventListener('seeked',()=>{if(!done){fin();status('RESUMED','Resumed at '+stamp(t));resumeGuardTarget=t;resumeGuardUntil=Date.now()+8000;resumeGuardTries=0;}},{once:true});
  try{video.currentTime=t;}catch(_){return;}
- setTimeout(()=>{if(done)return;done=true;if(video.currentTime<1||video.readyState<3){try{video.currentTime=0;}catch(_){}status('RESUME_SKIPPED','Could not resume - playing from the start');}},8000);
+ /* HIB 3.0.7.11: a seek on a streamed (DASH / HLS) source can take longer than 8 s to land on a slow start; give it 20 s before giving up */
+ setTimeout(()=>{if(done)return;done=true;if(video.currentTime<1||video.readyState<3){try{video.currentTime=0;}catch(_){}status('RESUME_SKIPPED','Could not resume - playing from the start');try{trace('RESUME_SKIPPED',{target:t,currentTime:video.currentTime,readyState:video.readyState});}catch(_){}}},20000);
+});
+/* HIB 3.0.7.11: some streaming engines jump back to the start (their own initial position) right after the resume seek. Within 8 s of "Resumed", a fall back to the very start is put right, twice at most. */
+video.addEventListener('timeupdate',()=>{
+ if(resumeGuardTarget===null)return;
+ if(Date.now()>resumeGuardUntil||resumeGuardTries>=2){resumeGuardTarget=null;return;}
+ if(video.currentTime<2&&resumeGuardTarget>30){resumeGuardTries++;try{trace('RESUME_REAPPLY',{target:resumeGuardTarget,currentTime:video.currentTime,try:resumeGuardTries});}catch(_){}try{video.currentTime=resumeGuardTarget;}catch(_){}}
 });
 video.addEventListener('volumechange',()=>{if(!volumeEditing)showAudio();});
 volume.addEventListener('input',()=>{volumeEditing=true;video.volume=Number(volume.value)/100;if(video.muted&&video.volume>0)video.muted=false;showAudio();volumeEditing=false;});
 mute.addEventListener('click',()=>{video.muted=!video.muted;showAudio();});
+/* RC306: Tab-owned temporary chunk cache. The background IndexedDB store is
+ * discarded when the source tab reloads/closes, and bounded per tab. A player
+ * close must not remove it. All cache calls are optional; network is fallback. */
+const hib306Cache={
+ async get(key,part){try{const r=await browser.runtime.sendMessage({type:'hib-rc306-cache-get',key,part});return r?.ok&&r.bytes?new Uint8Array(r.bytes):null;}catch(_){return null;}},
+ put(key,part,bytes){try{const copy=bytes.slice().buffer;void browser.runtime.sendMessage({type:'hib-rc306-cache-put',key,part,bytes:copy}).catch(()=>{});}catch(_){}},
+};
 /* RC479 / RC483: ADAPTIVE SEGMENT PREFETCH (DASH / HLS). A segmented stream is fetched one segment at a time, so on a server that answers only about as fast as
  * the video plays the read-ahead never gets going. The next segments are requested in parallel into the browser's HTTP cache; the player's own request for them is
  * then answered from the cache at once. The effort follows the buffer: SHORT buffer (< 15 s) = 6 requests at once, 14 segments ahead; 15-45 s = 3 at once; 45-100 s =
@@ -693,9 +839,9 @@ mute.addEventListener('click',()=>{video.muted=!video.muted;showAudio();});
  * prefetched segments do not come back fast from the cache (cache disabled / not cacheable) the prefetch switches itself off so it never doubles the traffic. */
 const pfDone=new Set(),pfSeen=new Set(),pfStore=new Map(),pfEnd=new Set();let pfBytes=0,pfServed=0;const PF_CAP=600*1024*1024;
 /* RC485: IN-MEMORY SEGMENT STORE (current video only). Prefetched segments live here, not in the browser's disk cache, and are served to the player's own requests by the XHR
- * hook below. Everything is dropped when the player is closed (X) or the tab goes away; only the saved mark / player type / source / duration / position remain. */
+ * hook below. Player-local hot copy is dropped on close; a bounded source-tab disk cache survives closing the player and is removed on tab close/reload. */
 function pfKey(u){return String(u).replace(/\d+(?=\.[a-z0-9]{2,5}(?:[?#]|$))/i,'#');}
-function pfPut(u,b){if(pfStore.has(u))return;pfStore.set(u,b);pfBytes+=b.byteLength;pfDone.add(u);while(pfBytes>PF_CAP&&pfStore.size>1){const k=pfStore.keys().next().value;pfBytes-=pfStore.get(k).byteLength;pfStore.delete(k);}}
+function pfPut(u,b,fromCache=false){if(pfStore.has(u))return;pfStore.set(u,b);pfBytes+=b.byteLength;pfDone.add(u);if(!fromCache)hib306Cache.put('seg:'+u,0,new Uint8Array(b));while(pfBytes>PF_CAP&&pfStore.size>1){const k=pfStore.keys().next().value;pfBytes-=pfStore.get(k).byteLength;pfStore.delete(k);}}
 function pfClear(){pfStore.clear();pfBytes=0;pfDone.clear();pfSeen.clear();pfEnd.clear();pfQueue.length=0;}
 (function(){const Real=window.XMLHttpRequest;if(!Real||Real.__hib)return;
  function HibXHR(){const x=new Real();let hit=false,url='',method='GET',hdr=false;const fk={readyState:0,status:0,statusText:'',response:null,responseURL:''};
@@ -724,7 +870,7 @@ function pfClear(){pfStore.clear();pfBytes=0;pfDone.clear();pfSeen.clear();pfEnd
 function pfFail(u){pfSeen.delete(u);pfPauseUntil=Date.now()+6000;}
 function pfPump(){if(pfOff){pfQueue.length=0;return;}
  if(Date.now()<pfPauseUntil)return;
- while(pfBusy<pfConc&&pfQueue.length){const u=pfQueue.shift();pfBusy++;fetch(u).then(r=>{if(r.ok)return r.arrayBuffer();if(r.status===404||r.status===410||r.status===416)return null;pfFail(u);return undefined;}).then(b=>{if(b)pfPut(u,b);else if(b===null)pfEnd.add(pfKey(u));}).catch(()=>{pfFail(u);}).finally(()=>{pfBusy--;pfPump();});}}
+ while(pfBusy<pfConc&&pfQueue.length){const u=pfQueue.shift();pfBusy++;(async()=>{const cached=await hib306Cache.get('seg:'+u,0);if(cached?.byteLength){pfPut(u,cached.buffer,true);return;}const r=await fetch(u);if(r.ok){pfPut(u,await r.arrayBuffer());return;}if(r.status===404||r.status===410||r.status===416){pfEnd.add(pfKey(u));return;}pfFail(u);})().catch(()=>{pfFail(u);}).finally(()=>{pfBusy--;pfPump();});}}
 // queues segment addresses for prefetch (known / already ended ones are skipped)
 function pfAdd(urls){for(const u of urls){if(!u||pfSeen.has(u)||pfEnd.has(pfKey(u)))continue;if(pfSeen.size>900){pfSeen.clear();}pfSeen.add(u);pfQueue.push(u);}pfPump();}
 // seconds of video buffered ahead of the playhead
@@ -738,7 +884,7 @@ function pfTick(){
  try{
   if(pfOff||!started)return;
   const ahead=pfAheadSeconds();
-  if(ahead<3){pfConc=1;pfSeg=3;}else if(ahead<15){pfConc=5;pfSeg=14;}else if(ahead<45){pfConc=3;pfSeg=10;}else if(ahead<100){pfConc=2;pfSeg=10;}else{pfConc=2;pfSeg=40;}   // buffer comfortable: keep filling the whole video at one request at a time (until the memory cap)
+  if(ahead<3){pfConc=6;pfSeg=14;}else if(ahead<15){pfConc=5;pfSeg=14;}else if(ahead<45){pfConc=3;pfSeg=10;}else if(ahead<100){pfConc=2;pfSeg=10;}else{pfConc=2;pfSeg=40;}   // buffer comfortable: keep filling the whole video at one request at a time (until the memory cap)
   for(const last of pfLastSeg.values())pfAdd(pfNumbered(last,pfSeg+1,2));   // from +2: +1 is what the player asks for itself right away
   if(pfHls){const {det,sn}=pfHls;const fr=det&&det.fragments;if(fr){const i=fr.findIndex(x=>x.sn===sn);if(i>=0)pfAdd(fr.slice(i+1,i+1+pfSeg).filter(x=>x.url&&!(x.byteRange&&x.byteRange.length)).map(x=>x.url));}}
   pfPump();
@@ -845,7 +991,9 @@ function commitSeek(){
  const target=seekTarget;
  seekTarget=null;seekEditing=false;
  if(target===null||!Number.isFinite(target))return;
+ if(seekLocked&&target>video.currentTime+0.25&&!(fcCachedAt&&fcCachedAt(target)>=3)){trace('FORWARD_SEEK_BLOCKED',{from:video.currentTime,target});syncSeek();status('CACHE_SEEK_LOCK','Forward seeking unlocks when 20 seconds are cached');return;}
  seekPending=target;seekPendingSince=performance.now();
+ if(target<=1)clearResumeAtStart();
  try{video.currentTime=target;}catch(e){seekPending=null;send('error',{code:'SEEK_FAILED',detail:String(e)});}
 }
 seek.addEventListener('change',commitSeek);
@@ -876,8 +1024,8 @@ video.addEventListener('error',()=>{if(engine==='html5'&&video.error&&(video.err
 /* RC500: SEEK LOCK. While the full local copy of a single-file video is still being made (the green part of the bar is not full yet) the time line and the Left / Right keys
  * are switched off: a jump in that state breaks playback. They unlock when the copy is complete and in use (the bar turns blue), when the copy cannot be made, or when it
  * makes no progress for 60 s. */
-let seekLocked=false,fcCtype='';
-function setSeekLock(on){seekLocked=!!on;try{seek.disabled=!!on;seek.title=on?'Jumping unlocks when the cache is complete (the green bar is full)':'';seek.style.opacity=on?'.55':'';}catch(_){}}
+let seekLocked=false,fcCtype='',fcCachedAt=null;   // fcCachedAt(t): seconds of video that are cached from time t onward without a gap (set while a local copy is being made)
+function setSeekLock(on){seekLocked=!!on;try{seek.disabled=false;seek.title=on?'Backward seeking is available. Forward seeking unlocks when 20 seconds are cached.':'';seek.style.opacity='';}catch(_){}}
 let fcActive=false,fcStarted=false,fcAbort=false,fcUrl=null,fcMap=null,aheadEl=null,fcFixState='';   // fcFixState: '' unknown, 'ok' repaired index in use, 'none' index fine, 'failed'
 async function fullCacheStart(url){
  if(fcStarted||fcActive)return;fcStarted=true;fcAbort=false;const lockT0=Date.now();
@@ -888,11 +1036,37 @@ async function fullCacheStart(url){
   const ctype=String(head.headers.get('Content-Type')||'');if(!/^(?:video\/|audio\/|application\/octet-stream|binary\/octet-stream)/i.test(ctype)){trace('FULL_CACHE_SKIP',{why:'not a media file',ctype});return;}   // RC503: any single-file video address (no '.mp4' needed in it: rule34video / others)
   const total=Number(cr[1]);fcTotal=total;fcCtype=ctype;try{await head.arrayBuffer();}catch(_){}
   if(!(total>=4e6&&total<=7e8)){trace('FULL_CACHE_SKIP',{why:'size',total});return;}
-  setSeekLock(true);                                    // RC500: no jumping until the copy is complete
-  {const lockedAt=lockT0,aheadOk=()=>{try{const dur=video.duration;if(!(dur>0))return false;if(bufferedAheadSec()>=45)return true;if(!fcMap||!fcMap.length)return false;const nn=fcMap.length;let k=Math.min(nn-1,Math.floor((video.currentTime/dur)*nn)),c=0;while(k<nn&&fcMap[k]){c++;k++;}return (c*CH/total)*dur>=45;}catch(_){return false;}};let lastDone=0,lastAt=Date.now();const wd=setInterval(()=>{if(!seekLocked||fcActive||fcAbort){clearInterval(wd);return;}const d=fcMap?fcMap.filter(Boolean).length:0;if(d!==lastDone){lastDone=d;lastAt=Date.now();}
-   // RC506: the lock is a short safety, not a wait for a slow server: at most 45 s (measured: the longest a copy needed to complete) and 25 s without any progress, then jumping is allowed even if the copy is not finished (jumps then use the stream itself / the partial copy)
-   if(Date.now()-lockedAt>45000||Date.now()-lastAt>25000||aheadOk()){setSeekLock(false);trace('SEEK_LOCK_RELEASED',{done:d,of:fcMap?fcMap.length:0,why:aheadOk()?'45 s ahead':'time'});clearInterval(wd);}},500);}   /* 3.0.1: 45 s of time OR 45 s of video already buffered / copied ahead of the playhead; the clock starts when the copy starts, checked every 0.5 s */
+  setSeekLock(true);                                    // RC500: no forward jumping until enough is cached (3.0.7.20: 20 s ahead of the playhead, see unlockWatch below)
+  // Seek lock stays one-way until the copy completes or its workers give up.
+  const hib306FileKey='file:'+url+'|'+total+'|'+ctype;
   const CH=2*1024*1024,n=Math.ceil(total/CH),parts=new Array(n),zeroPiece=new Uint8Array(CH),mime=/video\/webm/i.test(String(fcCtype))||/[.]webm(?:$|[?#\/])/i.test(url)?'video/webm':'video/mp4';fcMap=new Array(n).fill(false);let done=0,failed=false;
+  /* 3.0.7.20: the forward-seek lock lifts as soon as at least 20 s of the video are CACHED - the green part of the bar - and not only when the whole copy is complete.
+   * "Cached" is read exactly as the bar draws it (finished pieces, spread evenly over the duration), so what you see green is what counts: the total of all green parts,
+   * or what the player itself has buffered ahead of the playhead, reaching 20 s, or the green running to the end of the file, or fewer than 20 s left to play.
+   * While still locked, a jump INTO a green stretch (at least 3 s of it ahead of the target, or up to the end) is allowed at once. Once lifted it stays lifted. */
+  const UNLOCK_CACHED_S=20,pieceBytes=k=>(k===n-1)?(total-(n-1)*CH):CH;
+  fcCachedAt=t=>{                                          /* seconds cached from time t on, without a gap (0 when t is not in a green stretch) */
+   const dur=video.duration;if(!(dur>0)||!fcMap)return 0;
+   const bps=total/dur,byte=Math.min(total-1,Math.max(0,Math.floor(t*bps)));let k=Math.floor(byte/CH);const k0=k;let bytes=0;
+   while(k<n&&fcMap[k]){bytes+=pieceBytes(k);k++;}
+   if(!bytes)return 0;
+   return k>=n?Math.max(dur-t,bytes/bps):(bytes-(byte-k0*CH))/bps;};
+  const unlockWatch=setInterval(()=>{
+   try{
+    if(!seekLocked||fcAbort){clearInterval(unlockWatch);return;}
+    const dur=video.duration;if(!(dur>0))return;
+    const bps=total/dur,pos=Math.max(0,video.currentTime||0);
+    let cachedBytes=0;for(let k=0;k<n;k++)if(fcMap[k])cachedBytes+=pieceBytes(k);
+    const cachedTotal=cachedBytes/bps,ahead=fcCachedAt(pos);
+    let bufAhead=0;try{const b=video.buffered;for(let i=0;i<b.length;i++)if(b.start(i)<=pos+0.5&&b.end(i)>pos)bufAhead=Math.max(bufAhead,b.end(i)-pos);}catch(_){}
+    const toEnd=dur-pos,toTheEnd=fcMap[n-1]&&cachedBytes>=total;
+    if(Math.max(cachedTotal,ahead,bufAhead)>=UNLOCK_CACHED_S||toTheEnd||toEnd<=UNLOCK_CACHED_S){
+     clearInterval(unlockWatch);setSeekLock(false);
+     trace('SEEK_UNLOCKED',{cachedTotal:Math.round(cachedTotal*10)/10,ahead:Math.round(ahead*10)/10,bufAhead:Math.round(bufAhead*10)/10,toEnd:Math.round(toEnd)});
+     status0('CACHE_SEEK_UNLOCKED','Forward seeking available ('+UNLOCK_CACHED_S+' s cached)');
+    }
+   }catch(_){}
+  },500);
   const inflight=new Set(),ctls=new Set();
   /* RC489: a file whose index lists almost no sync samples (hentaisea: one in 34 084 frames, although a random-access picture exists every ~10 s) makes every jump decode from
    * the first frame. The corrected index (hibMp4Fix) is built from the first piece + a few hundred small reads and is used in every local copy made below. */
@@ -920,17 +1094,36 @@ async function fullCacheStart(url){
   /* 3.1 SLOW-PER-CONNECTION SERVERS (rule34video: ~300 KB/s per request while the video needs ~330 KB/s; parallel requests each keep the full speed).
    * The speed of finished pieces is measured; when a connection is slower than 1.5x the video's own data rate the copy no longer steps aside while playback stalls
    * (it is the only way to get ahead) and two extra workers join. On a fast server nothing changes (the copy still waits for smooth playback). */
+  let fcWaiting=0,fcStarveGo=0;
+  /* 3.0.7.22: a progress line every 10 s in the log (FULL_CACHE_PROGRESS): how much is held, where the first missing pieces are, what the workers are doing */
+  const progressT=setInterval(()=>{
+   try{
+    if(fcAbort||failed||done>=n){clearInterval(progressT);return;}
+    const miss=[];for(let k=0;k<n&&miss.length<6;k++)if(!fcMap[k])miss.push(k);
+    trace('FULL_CACHE_PROGRESS',{done,n,pct:Math.round(100*done/n),inflight:inflight.size,waiting:fcWaiting,slow:slowSrc(),extrasOff,speedKBs:Math.round(pieceSpeed/1024),pos:Math.round(video.currentTime),ahead:Math.round(pfAheadSeconds()*10)/10,rs:video.readyState,paused:video.paused,firstMissing:miss.join(',')});
+   }catch(_){}
+  },10000);
   let pieceSpeed=0,extrasOff=false;   // extrasOff: set at the first failed request; back to the careful 3.0.0 behaviour
   const slowSrc=()=>{if(extrasOff)return false;const b=(video.duration>0)?total/video.duration:0;return pieceSpeed>0&&b>0&&pieceSpeed<b*1.5;};
   const oneWorker=async(extra)=>{
    let rounds=0;
    while(!failed&&!fcAbort){
-    while(!fcAbort&&!video.ended&&(video.seeking||(pieceSpeed>0&&!slowSrc()&&!video.paused&&(video.readyState<3||pfAheadSeconds()<3))))await new Promise(res=>setTimeout(res,500));
+    /* 3.0.7.22: the copy steps aside while the player is short of data, but it must not wait for ever: a player that never builds a 3 s buffer (a server that hands data out
+     * just in time) kept every worker waiting and the green part stopped growing (88 % for good). After 8 s of waiting WITHOUT a real stall (picture flowing, not seeking)
+     * the worker fetches one piece anyway, so the copy always keeps moving. */
+    let waitedMs=0;fcWaiting++;
+    while(!fcAbort&&!video.ended&&(video.seeking||(pieceSpeed>0&&!slowSrc()&&!video.paused&&(video.readyState<3||pfAheadSeconds()<3)))){
+     if(waitedMs>=8000&&!video.seeking&&video.readyState>=3){if(++fcStarveGo%10===1)trace('FULL_CACHE_STARVED_GO',{done,n,ahead:Math.round(pfAheadSeconds()*10)/10,count:fcStarveGo});break;}
+     await new Promise(res=>setTimeout(res,500));waitedMs+=500;}
+    fcWaiting--;
     if(extra&&!slowSrc()){if(pick()<0||extrasOff&&done>=n)return;await new Promise(res=>setTimeout(res,1000));continue;}
     const k=pick();if(k<0)return;
     inflight.add(k);
     const a=k*CH,b=Math.min(total-1,a+CH-1);
     let ok=false,bad=0;
+    const disk=await hib306Cache.get(hib306FileKey,k);
+    if(disk?.byteLength===b-a+1){parts[k]=disk;done++;fcMap[k]=true;ok=true;}
+    if(ok){inflight.delete(k);rounds=0;continue;}
     while(!ok&&bad<8&&!fcAbort&&!failed){
      const ctl=new AbortController();ctls.add(ctl);let timedOut=false;const t0=performance.now();const tmo=setTimeout(()=>{timedOut=true;try{ctl.abort();}catch(_){}},30000);
      try{
@@ -942,6 +1135,7 @@ async function fullCacheStart(url){
       if(buf.length!==b-a+1)throw Error('short piece');
       {const sp=buf.length/Math.max(0.05,(performance.now()-t0)/1000);pieceSpeed=pieceSpeed?pieceSpeed*0.6+sp*0.4:sp;}
       parts[k]=buf;done++;ok=true;if(fcMap)fcMap[k]=true;
+      hib306Cache.put(hib306FileKey,k,buf);
      }catch(e){
       if(timedOut){extrasOff=true;bad++;trace('FULL_CACHE_PIECE_TIMEOUT',{k,bad});await new Promise(res=>setTimeout(res,Math.min(15000,600*bad*bad)));}
       else if(e&&e.name==='AbortError'){while(!fcAbort&&(video.seeking||(!video.paused&&video.readyState<3)))await new Promise(res=>setTimeout(res,500));}   // dropped for the player's sake: try again, not a failure
@@ -953,7 +1147,9 @@ async function fullCacheStart(url){
     else if(!failed&&!fcAbort){if(++rounds>10){failed=true;return;}trace('FULL_CACHE_REST',{k,rounds});await new Promise(res=>setTimeout(res,Math.min(60000,5000*rounds)));}
    }
   };
-  trace('FULL_CACHE_START',{total,pieces:n});
+  // Restore a few initial pieces before workers start, without delaying playback indefinitely.
+  for(let k=0;k<Math.min(n,4)&&!fcAbort;k++){const buf=await hib306Cache.get(hib306FileKey,k);const expected=Math.min(CH,total-k*CH);if(buf?.byteLength===expected){parts[k]=buf;fcMap[k]=true;done++;}}
+  trace('FULL_CACHE_START',{total,pieces:n,restored:done});
   /* RC485: PARTIAL LOCAL COPY. The pieces the copy already holds can serve a seek at once, before the whole file is there: when the player seeks (or stalls) to a spot whose
    * pieces (and the file's index, piece 0) are all held, the player switches to a local copy that contains everything up to the end of that held stretch (holes before it are
    * zero-filled and never read). Near the end of the held stretch it rebuilds the copy if more is held, otherwise it goes back to the original address at the same
@@ -990,6 +1186,7 @@ async function fullCacheStart(url){
    const last=coveredLast(t,45);if(last>=0)swapSparse(t,last,'seek');else if(mode==='sparse')toNative(t,'seek-outside');});
   setInterval(()=>{if(swapping||fcActive||fcAbort||video.ended)return;const t=video.currentTime;
    if(mode==='sparse'&&t>sparseEndT-6){const last=coveredLast(t,45);if(last>sparseLast+2)swapSparse(t,last,'extend');else if(t>sparseEndT)toNative(t,'edge');}
+   else if(mode==='native'&&video.paused&&gateTimer&&t<1){const last=coveredLast(0,25);if(last>=0){clearGate();swapSparse(0,last,'cached-start');}}
    else if(mode==='native'&&!video.paused&&video.readyState<3&&video.currentTime>0){const last=coveredLast(t,30);if(last>=0)swapSparse(t,last,'stall');}},1000);
   video.addEventListener('error',()=>{if(mode==='sparse'&&!swapping)toNative(video.currentTime||0,'error');});
   prepFix();
@@ -1051,7 +1248,25 @@ function reviveDirect(why){
  status('BUFFERING','Buffering… reconnecting');
  const back=()=>{video.removeEventListener('loadedmetadata',back);try{if(pos>1)video.currentTime=pos-1;}catch(_){}rvBusy=false;void playSafely();};
  video.addEventListener('loadedmetadata',back);
- setTimeout(()=>{if(rvBusy){video.removeEventListener('loadedmetadata',back);rvBusy=false;}},15000);
+  // RC510: video.load() may never deliver loadedmetadata (dead/expired CDN URL).
+  // It also pauses the video, so the ordinary stall watchdog skips it forever.
+  // Continue the bounded recovery independently of the paused state. An attempt
+  // token prevents an earlier timeout from interrupting a newer successful retry.
+  const recoveryAttempt=rvTries;
+  setTimeout(()=>{
+   if(!rvBusy||!started||engine!=='html5'||rvTries!==recoveryAttempt)return;
+   video.removeEventListener('loadedmetadata',back);
+   rvBusy=false;
+   trace('DIRECT_REVIVE_METADATA_TIMEOUT',{attempt:recoveryAttempt,pos,readyState:video.readyState,networkState:video.networkState});
+   if(video.readyState>=2&&!video.error){void playSafely();return;}
+   if(rvTries>=3){
+    traceFailure('DIRECT_RECONNECT_EXHAUSTED');
+    needFresh('metadata-timeout');
+    status('PLAYBACK_ERROR','Stream reconnect failed after 3 attempts: no media metadata received. Try reopening the video for a fresh address.');
+    return;
+   }
+   reviveDirect('metadata-timeout');
+  },15000);
  try{video.src=(fcActive&&fcUrl)?fcUrl:lastSource.url;video.load();}catch(_){rvBusy=false;}
  return true;
 }
@@ -1100,10 +1315,10 @@ function applyPlayerSettings(d){
  try{browser.storage.local.get('hibVolumeStep').then(d=>{if(d&&d.hibVolumeStep!=null)volumeStep=readStep(d.hibVolumeStep);}).catch(()=>{});
  browser.storage.onChanged.addListener((c,area)=>{if(area==='local'&&c.hibVolumeStep)volumeStep=readStep(c.hibVolumeStep.newValue);});}catch(_){}}
 // one keyboard map for the player: Space, Up/Down = volume, Left/Right = jump (Left/Right wait while the copy is being made)
-function playbackKey(key){switch(key){case ' ':case 'Spacebar':toggle();return true;case 'ArrowUp':video.volume=Math.min(1,Math.round(video.volume*100+volumeStep)/100);if(video.volume>0)video.muted=false;return true;case 'ArrowDown':video.volume=Math.max(0,Math.round(video.volume*100-volumeStep)/100);return true;case 'ArrowLeft':if(seekLocked)return true;if(Number.isFinite(video.duration))video.currentTime=Math.max(0,video.currentTime-jumpSeconds);return true;case 'ArrowRight':if(seekLocked)return true;if(Number.isFinite(video.duration))video.currentTime=Math.min(video.duration,video.currentTime+jumpSeconds);return true;default:return false;}}
+function playbackKey(key){switch(key){case ' ':case 'Spacebar':toggle();return true;case 'ArrowUp':video.volume=Math.min(1,Math.round(video.volume*100+volumeStep)/100);if(video.volume>0)video.muted=false;return true;case 'ArrowDown':video.volume=Math.max(0,Math.round(video.volume*100-volumeStep)/100);return true;case 'ArrowLeft':if(Number.isFinite(video.duration))video.currentTime=Math.max(0,video.currentTime-jumpSeconds);return true;case 'ArrowRight':if(seekLocked)return true;if(Number.isFinite(video.duration))video.currentTime=Math.min(video.duration,video.currentTime+jumpSeconds);return true;default:return false;}}
 window.addEventListener('keydown',e=>{const t=e.target;if(t?.matches?.('input:not([type=range]),textarea,select,[contenteditable]'))return;if(playbackKey(e.key)){e.preventDefault();e.stopPropagation();}},true);   // RC494: with the time line / volume slider focused the arrows keep their player meaning: Up/Down = volume, Left/Right = jump (the slider's own arrow handling is suppressed)
 captions.hidden=false;captions.disabled=true;captions.title='No subtitle track available';
-captions.addEventListener('click',()=>{const t=[...video.textTracks].find(x=>x.kind==='subtitles');if(t){t.mode=t.mode==='disabled'?'hidden':'disabled';captions.style.opacity=t.mode==='disabled'?'.5':'1';capAdoptTracks();}else if(window.hibAssSubtitles?.has()){captions.style.opacity=window.hibAssSubtitles.toggle()?'1':'.5';}});
+captions.addEventListener('click',()=>{const t=(video.querySelector('track[data-hib]')||{}).track||[...video.textTracks].find(x=>x.kind==='subtitles');if(t){t.mode=t.mode==='disabled'?'hidden':'disabled';captions.style.opacity=t.mode==='disabled'?'.5':'1';capAdoptTracks();}else if(window.hibAssSubtitles?.has()){captions.style.opacity=window.hibAssSubtitles.toggle()?'1':'.5';}});
 $('fullscreen').addEventListener('click',()=>{if(!document.fullscreenElement)document.documentElement.requestFullscreen().catch(()=>{});else document.exitFullscreen().catch(()=>{});});
 window.addEventListener('wheel',e=>{e.preventDefault();send('wheel',{deltaY:e.deltaY});},{passive:false});
 window.addEventListener('pagehide',stop);
@@ -1122,6 +1337,52 @@ send('ready');
  * (video_url / video_alt_url / video_alt_url2 with the labels 360p / 480p / 720p). The background fetches the page when the player opens (so the addresses are fresh:
  * they carry short-lived tokens) and returns the list; a selector appears in the control bar when there are two or more. Choosing one reopens the video at the same
  * position. A switched source streams from the server (no full local copy, so no seek lock). Generic by player engine, not by site name. */
+
+/* 3.0.7: site-specific quality preference; the player selector and toolbar site
+ * settings both write to this one storage map. "highest" is best available;
+ * "auto" lets adaptive HLS select, while direct sources choose best available. */
+const HIB_Q_GLOBAL='hibTestVideoQualityPreference';
+const HIB_Q_SITES='hibVideoQualityBySite';
+const HIB_Q_ALLOWED=new Set(['highest','auto','2160','1440','1080','720','480','360','240']);
+let hibQualityHost='',hibQualityPref='highest';
+function hibQualityHostFor(url){try{return new URL(url).hostname.toLowerCase().replace(/^www\./,'');}catch(_){return '';}}
+function hibQualityCanonical(height){const n=Math.round(Number(height));return Number.isInteger(n)&&n>=144&&n<=4320?String(n):'highest';}
+function hibQualityChoose(entries,preference){
+ if(!entries.length)return null;
+ const ranked=entries.filter(x=>Number(x.h)>0).sort((a,b)=>b.h-a.h||Number(b.b||0)-Number(a.b||0));
+ if(!ranked.length)return null;
+ if(!/^[0-9]{3,4}$/.test(preference))return ranked[0];
+ const maximum=Number(preference);
+ return ranked.find(x=>x.h<=maximum)||ranked[ranked.length-1];
+}
+async function hibQualityLoad(dest){
+ hibQualityHost=hibQualityHostFor(dest);
+ try{
+  const saved=await browser.storage.local.get([HIB_Q_GLOBAL,HIB_Q_SITES]);
+  const bySite=saved[HIB_Q_SITES]||{};
+  const requested=Object.prototype.hasOwnProperty.call(bySite,hibQualityHost)?bySite[hibQualityHost]:saved[HIB_Q_GLOBAL];
+  hibQualityPref=HIB_Q_ALLOWED.has(requested)?requested:'highest';
+ }catch(_){hibQualityPref='highest';}
+ trace('SITE_QUALITY_LOADED',{host:hibQualityHost,quality:hibQualityPref});
+}
+function hibQualitySave(choice){
+ if(!HIB_Q_ALLOWED.has(choice)||!hibQualityHost)return;
+ hibQualityPref=choice;
+ browser.storage.local.get(HIB_Q_SITES).then(v=>{
+  const sites=v[HIB_Q_SITES]&&typeof v[HIB_Q_SITES]==='object'?v[HIB_Q_SITES]:{};
+  return browser.storage.local.set({[HIB_Q_SITES]:{...sites,[hibQualityHost]:choice}});
+ }).catch(e=>trace('SITE_QUALITY_SAVE_FAILED',{error:String(e)}));
+ trace('SITE_QUALITY_SAVED',{host:hibQualityHost,quality:choice});
+}
+function hibApplyHlsQuality(){
+ if(!hls||!hls.levels?.length)return;
+ const p=hibQualityPref;
+ if(p==='auto'){hls.currentLevel=-1;trace('HLS_QUALITY_AUTO');return;}
+ const qualities=hls.levels.map((l,i)=>({i,h:Number(l?.height||0),b:Number(l?.bitrate||0)}));
+ const chosen=hibQualityChoose(qualities,p);
+ if(chosen){hls.currentLevel=chosen.i;trace('HLS_QUALITY_SELECTED',{requested:p,selected:chosen.h});}
+}
+
 let hibPageDest='',hibPlayerTitle='';   // hibPlayerTitle: the title shown in the player's own title bar ("site • episode · 1080p · Sub"); the saved files are named after it
 function hibPathKey(u){try{const x=new URL(u);return x.origin+x.pathname.replace(/[/]+$/,'');}catch(_){return String(u);}}
 async function hibLoadVariants(){
@@ -1132,15 +1393,53 @@ async function hibLoadVariants(){
   trace('VARIANTS',{count:list.length,labels:list.map(v=>v.label)});
   hibOfferToUmd(list);
   if(list.length<2||$('hibRes'))return;
+  // Apply a saved preference before presenting the selector. Do not switch
+  // sources when an equivalent-quality URL is already playing.
+  const offered=list.map(v=>({v,h:Number(v.res)||Number(String(v.label||'').match(/(\d{3,4})\s*p/i)?.[1]||0)}));
+  const preferred=hibQualityChoose(offered.filter(x=>x.h>0).map(x=>({h:x.h,v:x.v})),hibQualityPref);
+  if(preferred && hibPathKey(preferred.v.url)!==hibPathKey(lastSource.url)){
+   trace('SOURCE_QUALITY_APPLY',{requested:hibQualityPref,height:preferred.h});
+   hibSwitchSource(preferred.v.url,preferred.v.label||preferred.h+'p');
+  }
   const sel=document.createElement('select');sel.id='hibRes';sel.title='Resolution';sel.setAttribute('aria-label','Resolution');
   sel.style.cssText='background:#202026;color:#fff;border:1px solid #555;border-radius:4px;font:12px system-ui,sans-serif;padding:2px 3px;max-width:78px;';
   const curKey=hibPathKey(lastSource.url);let matched=false;
   for(const v of list){const o=document.createElement('option');o.value=v.url;o.textContent=v.label||(v.res?v.res+'p':'?');if(hibPathKey(v.url)===curKey){o.selected=true;matched=true;}sel.appendChild(o);}
   if(!matched){const o=document.createElement('option');o.value='';o.textContent='current';o.selected=true;sel.insertBefore(o,sel.firstChild);}
-  sel.addEventListener('change',()=>{const u=sel.value;if(u)hibSwitchSource(u,sel.options[sel.selectedIndex].textContent);try{sel.blur();window.focus();}catch(_){}});
+  sel.addEventListener('change',()=>{const u=sel.value;if(u){const match=String(sel.options[sel.selectedIndex].textContent).match(/(\d{3,4})\s*p/i);if(match)hibQualitySave(hibQualityCanonical(match[1]));hibSwitchSource(u,sel.options[sel.selectedIndex].textContent);}try{sel.blur();window.focus();}catch(_){}});
   sel.addEventListener('keydown',e=>{if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' ','Spacebar'].includes(e.key)){e.preventDefault();e.stopPropagation();playbackKey(e.key);}});   // mouse only: the arrow keys keep meaning volume / jump, they never change the resolution
   const ctl=$('controls'),before=$('captionSmaller');ctl.insertBefore(sel,before||$('fullscreen'));
  }catch(e){trace('VARIANTS_FAILED',{error:String(e)});}
+}
+/* 3.0.7: DASH adaptive levels share the same saved site preference as HLS. */
+function hibLoadDashLevels(){
+ try{
+  if(!dash||typeof dash.getBitrateInfoListFor!=='function')return;
+  const levels=dash.getBitrateInfoListFor('video')||[];
+  const items=levels.map((l,i)=>({i:Number.isInteger(l.qualityIndex)?l.qualityIndex:i,h:Number(l.height||0),b:Number(l.bitrate||0)}));
+  const preferred=hibQualityChoose(items,hibQualityPref);
+  const apply=choice=>{
+   const auto=choice==='auto';
+   try{dash.updateSettings({streaming:{abr:{autoSwitchBitrate:{video:auto}}}});}catch(_){}
+   if(!auto){const chosen=hibQualityChoose(items,choice);if(chosen&&typeof dash.setQualityFor==='function')dash.setQualityFor('video',chosen.i);}
+  };
+  apply(hibQualityPref);
+  if(items.filter(x=>x.h>0).length<2||$('hibDashLevel'))return;
+  const sel=document.createElement('select');sel.id='hibDashLevel';sel.title='Quality';sel.setAttribute('aria-label','Quality');
+  sel.style.cssText='background:#202026;color:#fff;border:1px solid #555;border-radius:4px;font:12px system-ui,sans-serif;padding:2px 3px;max-width:78px;';
+  const auto=document.createElement('option');auto.value='auto';auto.textContent='Auto';sel.appendChild(auto);
+  const shown=new Set();
+  for(const x of items.slice().sort((a,b)=>b.h-a.h||b.b-a.b)){
+   if(!x.h||shown.has(x.h))continue;shown.add(x.h);
+   const opt=document.createElement('option');opt.value=String(x.h);opt.textContent=x.h+'p';sel.appendChild(opt);
+  }
+  const selected=hibQualityPref==='auto'?null:preferred;
+  sel.value=selected?String(selected.h):'auto';
+  sel.addEventListener('change',()=>{const choice=sel.value==='auto'?'auto':hibQualityCanonical(sel.value);apply(choice);hibQualitySave(choice);try{sel.blur();window.focus();}catch(_){}});
+  sel.addEventListener('keydown',e=>{if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' ','Spacebar'].includes(e.key)){e.preventDefault();e.stopPropagation();playbackKey(e.key);}});
+  const ctl=$('controls'),before=$('captionSmaller');ctl.insertBefore(sel,before||$('fullscreen'));
+  trace('DASH_QUALITY_READY',{requested:hibQualityPref,selected:sel.value,available:items.map(x=>x.h)});
+ }catch(e){trace('DASH_QUALITY_FAILED',{error:String(e)});}
 }
 /* 3.0.1 QUALITY CHOICE FOR HLS STREAMS (the stream's own qualities, e.g. 360p / 720p / 1080p): a selector in the control bar, filled from the player's quality list as soon as
  * it is known. Auto = the player decides; a height = that quality at once. Mouse only (the arrow keys keep meaning volume / jump). Generic by player engine, not by site. */
@@ -1160,9 +1459,10 @@ function hibLoadLevels(){
    const seen=new Set();
    for(const x of heights){if(seen.has(x.h))continue;seen.add(x.h);const o=document.createElement('option');o.value=String(x.i);o.textContent=x.h+'p';sel.appendChild(o);}
    if(sel.options.length<3)return;
-   sel.value='-1';
-   if(heights.length){try{hls.currentLevel=heights[0].i;sel.value=String(heights[0].i);trace('LEVEL_DEFAULT_BEST',{height:heights[0].h});}catch(_){}}   // starts at the best quality (Auto would begin at the lowest and look blocky); Auto stays one click away
-   sel.addEventListener('change',()=>{try{hls.currentLevel=Number(sel.value);trace('LEVEL_CHOSEN',{value:sel.value,text:sel.options[sel.selectedIndex].textContent});sel.blur();window.focus();}catch(e){trace('LEVEL_FAILED',{error:String(e)});}});
+   hibApplyHlsQuality();
+   sel.value=hibQualityPref==='auto'?'-1':String(hls.currentLevel);
+   if(![...sel.options].some(o=>o.value===sel.value))sel.value='-1';
+   sel.addEventListener('change',()=>{try{hls.currentLevel=Number(sel.value);hibQualitySave(sel.value==='-1'?'auto':hibQualityCanonical(hls.levels[Number(sel.value)]?.height));trace('LEVEL_CHOSEN',{value:sel.value,text:sel.options[sel.selectedIndex].textContent});sel.blur();window.focus();}catch(e){trace('LEVEL_FAILED',{error:String(e)});}});
    sel.addEventListener('keydown',e=>{if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' ','Spacebar'].includes(e.key)){e.preventDefault();e.stopPropagation();playbackKey(e.key);}});
    const ctl=$('controls'),before=$('captionSmaller');ctl.insertBefore(sel,before||$('fullscreen'));
    trace('LEVELS',{count:hls.levels.length,heights:heights.map(x=>x.h)});
@@ -1237,6 +1537,25 @@ window.addEventListener('message',e=>{const d=e.data;if(e.source!==parent||!d||d
  const show=async()=>{try{const d=await browser.storage.local.get(KEY);btn.hidden=d[KEY]!==true;}catch(_){btn.hidden=true;}};
  void show();
  try{browser.storage.onChanged.addListener((c,a)=>{if(a==='local'&&c[KEY])void show();});}catch(_){}
+ /* HIB 3.0.7.6: the button is GREYED OUT (disabled, with the reason as its tooltip) whenever the stream being played cannot be downloaded: a DASH stream, an
+  * engine that is not direct-file or HLS, or nothing playing yet. It is re-checked twice a second because the engine is only known once playback has started. */
+ const noDownloadReason=()=>{
+  const src=lastSource&&lastSource.url;
+  if(!src)return 'nothing is playing yet';
+  if(engine==='dash')return 'DASH streams cannot be downloaded yet';
+  if(engine!=='hls'&&engine!=='html5')return 'this stream type cannot be downloaded';
+  if(/^(?:blob|data|mediasource):/i.test(String(src)))return 'this stream cannot be downloaded';
+  return '';
+ };
+ const syncState=()=>{
+  if(busy)return;
+  const why=noDownloadReason();
+  btn.disabled=!!why;
+  btn.style.opacity=why?'.35':'';btn.style.filter=why?'grayscale(1)':'';btn.style.cursor=why?'not-allowed':'';
+  const t=why?'Download not available: '+why:'Download video and subtitles (separate files)';
+  if(btn.title!==t){btn.title=t;btn.setAttribute('aria-label',t);}
+ };
+ setInterval(syncState,500);syncState();
 
  const clean=s=>String(s||'').replace(/[\\/:*?"<>|\u0000-\u001f]+/g,' ').replace(/\s+/g,' ').trim().slice(0,120);
  const absolute=(u,base)=>{try{return new URL(u,base).href;}catch(_){return null;}};
@@ -1375,7 +1694,7 @@ window.addEventListener('message',e=>{const d=e.data;if(e.source!==parent||!d||d
    const subs=[];
    /* 3.0.1: ONLY the subtitle language being watched (the track chosen in the player's subtitle list; when none is shown, the player's default language), not every track the stream offers. */
    try{
-    const cur=subTracks.find(t=>t.id===subCurrent)||(subCurrent==='off'?subTracks.find(t=>t.id===chooseDefaultSubTrack()):null);
+    const cur=subTracks.find(t=>t.id===String(subCurrent).replace(/\|alt$/,''))||(subCurrent==='off'?subTracks.find(t=>t.id===chooseDefaultSubTrack()):null);
     if(cur)subs.push(cur);
     notes.push(cur?'subtitle: '+(cur.lang||cur.label||cur.id):'no subtitle selected (tracks offered: '+subTracks.length+', current: '+subCurrent+')');
    }catch(e){notes.push('subtitle check failed: '+String(e&&e.message||e));}
@@ -1398,7 +1717,7 @@ window.addEventListener('message',e=>{const d=e.data;if(e.source!==parent||!d||d
    }
    say('Saved '+saved.length+' file'+(saved.length===1?'':'s')+' to your Downloads folder: '+saved.join(', ')+'  ['+notes.join('; ')+']');
   }catch(e){say('Download failed: '+String(e&&e.message||e));}
-  finally{busy=false;btn.disabled=false;}
+  finally{busy=false;syncState();}
  }
  btn.addEventListener('click',run);
 })();

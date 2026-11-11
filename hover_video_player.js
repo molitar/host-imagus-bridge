@@ -25,7 +25,9 @@
  const validURL=(raw)=>{try{const u=new URL(raw,document.baseURI);return /^https?:$/.test(u.protocol)&&mediaPattern.test(u.pathname)?u.href:null;}catch{return null;}};
  const stage=()=>window.__HIB_CARD_STAGE_1__;
  // RC281: image-viewer interaction has priority over video-card hover.
- const hibViewerOpen=()=>!!document.querySelector('[data-hib-rc215-viewer="1"]');
+ /* HIB 3.0.7.7: the HIB VIDEO PLAYER window counts as "a viewer is open" too (it used to be only the image viewer): while it is open - or still opening, its window exists
+ * from the first moment - hovering cards behind it starts nothing, so no scans or auto-opens pile up to fire when it is closed. */
+ const hibViewerOpen=()=>!!document.querySelector('[data-hib-rc215-viewer="1"],#hib-v101-player');
 
  // RC253: resolve a destination only when it is actually represented by this
  // physical card. Do not follow unrelated page, sidebar, or recommendation links.
@@ -81,8 +83,11 @@
   }
   const rc291Stale=item=>!Number.isFinite(item.cachedAt)||Date.now()-item.cachedAt>RC291_MAX_AGE||item.cachedAt>Date.now()+60000;   // RC465: an address that ran out is 'stale', not 'bad': the episode stays known (see liveVerified)
   // 'ok' = usable on this page, 'foreign' = another site's entry (left alone unless old), 'bad' = to be deleted
+  /* 3.0.7.19: a saved address in an advertising / sponsor folder (…/partners/x.mp4) is never the episode: it is dropped when the cache loads and again when it is about to open */
+  const hibAdLikeSource=u=>{try{return /(?:^|[\/_-])(?:ads?|adverts?|advertis(?:e|es|ing|ements?)|promos?|promotions?|preroll|partners?|sponsors?|sponsored|affiliates?)(?:[\/_-]|$)/i.test(new URL(u).pathname);}catch(_){return false;}};
   const rc291State=(key,item)=>{
     if(!key||!item||typeof item!=='object'||typeof item.source!=='string'||item.cacheKey!==key)return 'bad';
+    if(hibAdLikeSource(item.source))return 'bad';
     if(rc291Stale(item))return 'bad';
     try{const url=new URL(item.source);if(!(/^https?:$/.test(url.protocol)&&!!item.destination))return 'bad';}catch{return 'bad';}
     if(typeof item.origin!=='string')return 'bad';
@@ -397,7 +402,7 @@
   const subs={};
   const subsTask=Promise.race([browser.runtime.sendMessage({type:'hib-rc332-get-subs',url:media.source,page:media.destination}),new Promise(r=>setTimeout(()=>r(null),25000))]).then(r=>{if(r&&r.ok&&(r.text||r.url||(r.tracks&&r.tracks.length))){Object.assign(subs,{text:r.text,label:r.label,format:r.format,url:r.url,tracks:r.tracks||[],fonts:r.fonts||[]});window.dispatchEvent(new CustomEvent('hib-animeid-subtitles-ready',{detail:{media:new URL(media.source).href}}));}}).catch(()=>{});
   let deadWhy='';
-  if(media.stale)alive=false;   // RC465: its address has run out (short-lived signature): go straight to the fresh scan below
+  if(media.stale||hibAdLikeSource(media.source)){alive=false;if(hibAdLikeSource(media.source))hibOpenTrace('OPEN_AD_SOURCE_DROPPED',{src:String(media.source).slice(-80)});}   // RC465: its address has run out (short-lived signature): go straight to the fresh scan below
   else try{const r=await browser.runtime.sendMessage({type:'hib-rc326-verify-url',url:media.source,referrer:media.referrer||media.destination});alive=!(r&&r.alive===false);deadWhy=(r&&r.reason)||'';}catch(_){alive=true;}
   void subsTask;
   hibOpenTrace('OPEN_VERIFIED',{alive});
@@ -417,7 +422,7 @@
   /* 3.0.1: an address whose manifest is a web page (one broken mirror host of a streaming site) must NOT be remembered as the known file: the rescan would accept the same bad host again. At most 3 rescans per card. */
   const hibRescans=(window.__hibRescans=window.__hibRescans||new Map());const hibRescanN=(hibRescans.get(media.cacheKey)||0)+1;hibRescans.set(media.cacheKey,hibRescanN);
   if(hibRescanN>3){hibRescans.delete(media.cacheKey);openPlayer({url:media.source,format,referrer:media.referrer||media.destination,cacheKey:media.cacheKey,destination:media.destination,card,subtitles:subs});spinnerLock=false;clearSpinner(true);return;}   // enough rescans: open it and let the player's own retry take over
-  if(deadWhy!=='not-a-manifest')hibKnownSource.set(media.cacheKey,media.source);   // RC467: the refresh scan may accept the same file with a new signature at once
+  if(deadWhy!=='not-a-manifest'&&!hibAdLikeSource(media.source))hibKnownSource.set(media.cacheKey,media.source);   // RC467: the refresh scan may accept the same file with a new signature at once
   rc291Drop(media.cacheKey);verifiedCards.delete(card.element);ready=null;
   /* RC469: the spinner keeps turning from the right-click until the refreshed video is open (the scan below replaces it, it is never removed in between) */
   hibAutoOpenEl=card.element;hibAutoOpenAt=Date.now();
@@ -663,6 +668,15 @@
     // A watch URL is NOT a verified media URL. No player launch in this build.
     const requestedEpisodeKey=verifiedDestinationKey(card);
     let result=null;
+    /* 3.0.7.29: a page script (Reddit video, hib_reddit_video.js) may already know the video file of this card (Reddit's own post data, a RedGIFs link): then no hidden scan tab is needed */
+    if(destination&&requestedEpisodeKey&&typeof window.__hibExternalSource==='function'){
+     let pre=null;try{pre=await window.__hibExternalSource(card.element,destination);}catch(_){}
+     if(pre&&pre.url&&card.element.isConnected&&verifiedDestinationKey(card)===requestedEpisodeKey&&cacheMediaForCard(card,{card:card.element,destination,source:pre.url,referrer:pre.referrer||'',kind:pre.format||'mp4',engine:null,episodeId:null})){
+      clearSpinner();showIndicator(card,'\u2212','Verified media \u2014 right click to play (HIB player)');
+      console.info('[HIB Reddit video]',{status:'EXTERNAL_SOURCE_READY',destination,source:pre.url});
+      return;
+     }
+    }
     if(destination&&!direct){
      console.info('[HIB HOVER VIDEO]',{status:'RC259_PLAYER_PROBE_STARTED',destination});
      try{result=await browser.runtime.sendMessage({type:'hib-rc259-probe-video',pageUrl:destination,knownSource:hibKnownSource.get(requestedEpisodeKey)||undefined});}
@@ -684,8 +698,8 @@
       console.info('[HIB RC268]',{status:'VERIFIED_URL_DELIVERED',url:source.url,engine:result.detectedEngine,elapsedMs:result.elapsedMs});
       extractionPanel({destination:source.url,direct:true,verified:true,title:card.title||''});
       if(!cacheMediaForCard(card,{card:card.element,destination,source:source.url,referrer:source.frame||'',kind:source.format||source.kind||'verified-media',engine:result.detectedEngine||null,episodeId:null}))return;
-      clearSpinner();showIndicator(card,'−','Verified media — right click for restored unified player');
-      if(hibAutoOpenEl===card.element){hibAutoOpenEl=null;if(hovered?.element===card.element){const m2=liveVerified(verifiedDestinationKey(card));if(m2)hibOpenVerified({media:m2,format:undefined,card});}}
+      clearSpinner();showIndicator(card,'−','Verified '+(String(result.detectedEngine||'')&&result.detectedEngine!=='custom'?result.detectedEngine+(/^(?:dash|hls)$/i.test(String(source.format||''))?' / '+String(source.format).toUpperCase():'')+' ':(/^(?:dash|hls)$/i.test(String(source.format||''))?String(source.format).toUpperCase()+' ':''))+'media — right click to play (player type is saved for this site)');   // HIB 3.0.9: the tag names the player type, whatever it is
+      if(hibAutoOpenEl===card.element){hibAutoOpenEl=null;if(!hibViewerOpen()&&hovered?.element===card.element){const m2=liveVerified(verifiedDestinationKey(card));if(m2)hibOpenVerified({media:m2,format:undefined,card});}}
       try{const ack=await browser.runtime.sendMessage({type:'hib-rc268-source-received',token:result.resultToken,url:source.url});
        console.info('[HIB RC279]',{status:'SOURCE_ACK_RESULT',ok:!!ack?.ok,closed:ack?.closed||0,error:ack?.error||null});}catch(e){console.warn('[HIB RC268] ACK_FAILED',String(e));}
     }

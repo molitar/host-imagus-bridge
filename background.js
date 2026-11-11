@@ -775,6 +775,8 @@ function hibRc297LooksLikeAd(h){
   const mainPlayerPlaying=(h.kind==='currentSrc'&&h.maxAdvance>=1&&h.w*h.h>=80000)||(h.kind==='configSource'&&h.maxAdvance>=3&&!(h.w*h.h)&&(h.readyState||0)>=2);
   if(!mainPlayerPlaying&&/(?:^|[^a-z])(?:preview|previews|teaser|trailer|heatmap|thumb|thumbs|sample)(?:[^a-z]|$)/.test(path))return true;
   if(/[/](?:ads?|bnr|banners?)[/]/.test(path))return true;
+  /* 3.0.7.19: sponsor folders. miohentai.com served its partner advertisement as cdn.../partners/PI_720p.mp4, which played, advanced and was taken for the episode. */
+  if(/(?:^|[\/_-])(?:adverts?|advertis(?:e|es|ing|ements?)|promos?|promotions?|partners?|sponsors?|sponsored|affiliates?)(?:[\/_-]|$)/.test(path))return true;
  }catch(_){}
  return false;
 }
@@ -937,8 +939,11 @@ const hibRc133ResolveMedia=(msg,sender)=>{
    // This is a read-only preflight. The RC149 live playback loop below
    // retains exclusive responsibility for verifying playable media.
    let hibRc150Probe={engine:'custom',probes:[]};
+   let hibSiteAdaptive=null,hibSiteKnown=null;   // HIB 3.0.7.7/9: hibSiteKnown = the player type this site is registered with (ANY type: html5, jwplayer, videojs, plyr, hlsjs, dashjs, shaka, flowplayer, nplayer, iframe); hibSiteAdaptive = 'dash' / 'hls' when its format is known. Read by the live loop below
    try{
     const saved=await HIBRC150.readProfile(target.hostname,target.pathname);
+    hibSiteAdaptive=(saved&&(saved.format==='dash'||saved.engine==='dashjs'||saved.engine==='shaka'))?'dash':(saved&&(saved.format==='hls'||saved.engine==='hlsjs'))?'hls':null;
+    hibSiteKnown=(saved&&saved.engine)||null;
     const order=HIBRC150.buildPlan(saved);
     // RC284: do not run every engine when a previously identified engine exists.
     // A failed targeted probe may fall back to the original universal discovery.
@@ -1382,12 +1387,17 @@ const hibRc133ResolveMedia=(msg,sender)=>{
     const hibUnsupportedMode=hibUnsupported&&hibNoneAdvanced&&Date.now()-began>=5000;
      // RC453: an ADAPTIVE (DASH / HLS) page player that is fully loaded and big but does not advance in this background window (the site's own player needs a real
      // gesture; hstream) is accepted after 8 s, like the 'unsupported' case: the manifest is handed to the HIB player, which plays it with dash.js / hls.js.
-     const hibIdleReady=h=>hibNoneAdvanced&&Date.now()-began>=8000&&(h.kind==='currentSrc'||h.kind==='source')&&/\.(?:mpd|m3u8)(?:[?#]|$)/i.test(String(h.url).split('?')[0]+'')&&(h.readyState||0)>=3&&h.w*h.h>=80000;
+     /* HIB 3.0.7.9 KNOWN PLAYER TYPE (every type): once a site is registered with its player type the scan jumps straight to that type (targeted probe above) and does not sit through the
+      * general waits for a page player that is not advancing in this hidden window: a loaded video element with a manifest or a plain video file is accepted after about 1.2 s (8 s when the
+      * site is not known yet), and for DASH the manifest request itself counts (a dash.js player plays from a blob: address, so the page shows no usable address). */
+     const hibIdleMs=hibSiteKnown?1200:8000;
+     const hibFileOrManifest=/\.(?:mpd|m3u8|mp4|webm|m4v)(?:[?#]|$)/i,hibManifestOnly=/\.(?:mpd|m3u8)(?:[?#]|$)/i;
+     const hibIdleReady=h=>hibNoneAdvanced&&Date.now()-began>=hibIdleMs&&(((h.kind==='currentSrc'||h.kind==='source')&&(hibSiteKnown?hibFileOrManifest:hibManifestOnly).test(String(h.url).split('?')[0]+'')&&(h.readyState||0)>=3&&h.w*h.h>=80000)||(hibSiteAdaptive==='dash'&&/^(?:netMedia|configSource|scriptSource)$/.test(h.kind)&&/\.mpd(?:[?#]|$)/i.test(String(h.url).split('?')[0]+'')));
     const usable=[...history.values()].filter(h=>
       !hibRc297LooksLikeAd(h) &&
-      (h.observations>=1) && ((h.maxAdvance>=1 && h.maxMediaTime>=1 && h.readyState>=2) || (h.kind==='hlsManifest'&&h.mVerified===true&&Date.now()-began>=6000&&hibNoneAdvanced) || (hibUnsupportedMode&&/^(?:currentSrc|src|videojs|source|configSource|scriptSource|netMedia)$/.test(h.kind)) || hibIdleReady(h) || hibKnownHit(h) || ((h.kind==='configSource'||h.kind==='netMedia'||h.kind==='scriptSource') && [...history.values()].some(x=>x.maxAdvance>=1&&x.maxMediaTime>=1&&x.readyState>=2))) &&
+      (h.observations>=1) && ((h.maxAdvance>=1 && h.maxMediaTime>=1 && h.readyState>=2) || (h.kind==='hlsManifest'&&h.mVerified===true&&Date.now()-began>=(hibSiteKnown?1500:6000)&&hibNoneAdvanced) || (hibUnsupportedMode&&/^(?:currentSrc|src|videojs|source|configSource|scriptSource|netMedia)$/.test(h.kind)) || hibIdleReady(h) || hibKnownHit(h) || ((h.kind==='configSource'||h.kind==='netMedia'||h.kind==='scriptSource') && [...history.values()].some(x=>x.maxAdvance>=1&&x.maxMediaTime>=1&&x.readyState>=2))) &&
       (Date.now()-began-h.firstSeenMs)>=((h.kind==='configSource'||hibRc297SlugScore(h.url,target)>=2)?250:1000) && /^(?:currentSrc|src|videojs|source|hlsManifest|configSource|netMedia|scriptSource)$/.test(h.kind) &&
-      !/(?:^|[\/_-])(?:ad|ads|advert|advertising|promo|preroll)(?:[\/_-]|$)/i.test(new URL(h.url).pathname));
+      !/(?:^|[\/_-])(?:ad|ads|adverts?|advertis(?:e|es|ing|ements?)|promos?|promotions?|preroll|partners?|sponsors?|sponsored|affiliates?)(?:[\/_-]|$)/i.test(new URL(h.url).pathname));
     let usablePref=usable;
     try{
      // (no 'own frame first' rule: many sites keep the real player in an iframe and put native ads in the page itself)

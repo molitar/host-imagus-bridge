@@ -229,9 +229,14 @@
       <label for="hibTestQualityDefault" style="display:block;margin-top:8px">Preferred source quality</label>
       <select id="hibTestQualityDefault" style="width:100%;margin-top:5px">
         <option value="highest">Highest available (default)</option>
-        <option value="auto">Auto, when adaptive streaming supports it</option>
+        <option value="auto">Auto (adaptive streams)</option>
+        <option value="2160">4K / 2160p (or closest lower)</option>
+        <option value="1440">1440p (or closest lower)</option>
+        <option value="1080">1080p (or closest lower)</option>
+        <option value="720">720p (or closest lower)</option>
+        <option value="480">480p (or closest lower)</option>
       </select>
-      <div class="note">Audio applies to HIB's direct and HLS players. Source-quality preference is reserved for multi-source selection; it does not currently change playback quality.</div>
+      <div class="note">Audio applies to HIB's direct and HLS players. Player quality choices persist per site. Site overrides take precedence over this global default; unavailable resolutions fall back to the closest lower option.</div>
       <div id="hibV210MediaStatus" style="font-size:11px;margin-top:8px;opacity:.85">Loading settings...</div>
     </div>
     <button id="hibTestScanner" class="secondary">Scan Video Site (TEST)</button>

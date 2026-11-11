@@ -410,13 +410,13 @@ function scan(){const seen=new Set(),rows=[];
  // RC163: root-level, pointer-transparent, fixed coordinate outline layer.
  // The layer is separate from site card CSS and covers the viewport.
  const overlayLayer=document.createElement('div');overlayLayer.id='hib-rc163-overlay-layer';
- Object.assign(overlayLayer.style,{position:'fixed',inset:'0',zIndex:'2147483646',pointerEvents:'none',overflow:'hidden'});
+ Object.assign(overlayLayer.style,{position:'fixed',inset:'0',zIndex:'1',pointerEvents:'none',overflow:'hidden'});
  const outline=document.createElement('div');outline.id='hib-rc157-hover-outline';
- Object.assign(outline.style,{position:'absolute',display:'none',pointerEvents:'none',boxSizing:'border-box',border:'4px dashed #00dfff',background:'transparent'});
+ Object.assign(outline.style,{position:'absolute',display:'none',pointerEvents:'none',boxSizing:'border-box',border:'2px dashed #ff0000',background:'transparent'});
  overlayLayer.appendChild(outline);
   // RC186: Optional learned thumbnail highlight; automatic hover/detection otherwise unchanged.
   const thumbnailOutline=document.createElement('div');thumbnailOutline.id='hib-rc186-thumbnail-outline';
-  Object.assign(thumbnailOutline.style,{position:'absolute',display:'none',pointerEvents:'none',boxSizing:'border-box',border:'4px dashed #ffd42a',background:'transparent'});
+  Object.assign(thumbnailOutline.style,{position:'absolute',display:'none',pointerEvents:'none',boxSizing:'border-box',border:'2px dashed #ffd42a',background:'transparent'});
   overlayLayer.appendChild(thumbnailOutline);
   function paintedThumbnail(){
     if(!hovered)return null;
@@ -435,7 +435,15 @@ let pickPreviewOk=false,pickSavedReadOnly=false;
  /* RC434: single-page sites (React / Next, e.g. hentaihaven.xxx) rebuild <html>'s children while they hydrate and silently DELETE the overlay layer
   * that was appended at start-up, so the cyan card outline never showed even though cards were detected. The layer is re-attached whenever it is
   * needed (every paint) and whenever something removes it. */
- function ensureOverlay(){if(!overlayLayer.isConnected&&document.documentElement)document.documentElement.appendChild(overlayLayer);}
+ /* HIB v3.0.3 MENU STACKING:
+   * Normal hover outlines stay below site menus. The card picker alone
+   * restores the high stacking layer needed for its selection outlines.
+   */
+  function ensureOverlay(){
+   if(!overlayLayer.isConnected&&document.documentElement)
+    document.documentElement.appendChild(overlayLayer);
+   overlayLayer.style.zIndex=picker?'2147483646':'1';
+  }
  /* RC476: the cyan card outline / yellow thumbnail outline are working aids: shown while picking / inspecting cards, or when the user has switched Diagnostics mode ON (stored true). Plain browsing stays clean. */
  let hibOutlinesOn=false;
  try{browser.storage.local.get('hibDiagMode').then(v=>{hibOutlinesOn=v&&v.hibDiagMode===true;}).catch(()=>{});browser.storage.onChanged.addListener((ch,area)=>{if(area==='local'&&ch.hibDiagMode){hibOutlinesOn=ch.hibDiagMode.newValue===true;if(!hibOutlinesOn)inspectMode=false;paintOutline();}});}catch(_){}
@@ -445,7 +453,8 @@ let pickPreviewOk=false,pickSavedReadOnly=false;
  function paintOutline(){ensureOverlay();
  /* RC499: the card the pointer is on always gets a dashed cyan outline, so a card can be recognised before anything is marked on it. While picking / inspecting cards or with
   * Diagnostics mode on it is the full 4 px outline (plus the yellow thumbnail outline); otherwise it is a light 1 px dash that stays out of the way. */
- const full=hibOutlinesOn||!!picker||inspectMode;outline.style.border=full?'4px dashed #00dfff':'1px dashed #00dfff';
+ /* Normal browsing uses the Imagus-style red 2px dashed hover. Cyan card and yellow thumbnail outlines are reserved for the picker. */
+  const full=!!picker;outline.style.border=full?'4px dashed #00dfff':'2px dashed #ff0000';
  if(!hovered||!outline.isConnected){outline.style.display='none';return;}positionOverlay(hovered.el,outline);
  if(!full){thumbnailOutline.style.display='none';return;}
  const thumb=paintedThumbnail();if(thumb)positionOverlay(thumb,thumbnailOutline);else thumbnailOutline.style.display='none';}
@@ -455,11 +464,35 @@ let pickPreviewOk=false,pickSavedReadOnly=false;
  // RC157 / POINTER_HIT_TEST: identify the *actual* card under the mouse,
  // even when a decorative site overlay is painted above its link.
  function cardAtPoint(x,y){const hit=document.elementsFromPoint(x,y);for(const el of hit){const row=relevant(el);if(row)return row;}const manual=inventory.find(r=>r.manual&&(()=>{const b=r.el.getBoundingClientRect();return b.width>12&&b.height>12&&x>=b.left&&x<=b.right&&y>=b.top&&y<=b.bottom;})());if(manual)return manual;return inventory.find(r=>{const b=r.el.getBoundingClientRect();return b.width>12&&b.height>12&&x>=b.left&&x<=b.right&&y>=b.top&&y<=b.bottom;})||null;}
- function onMove(e){if(picker)return;if(!enabled||inspectMode)return;const row=cardAtPoint(e.clientX,e.clientY)||relevant(e.target);setHover(row);if(row)paintOutline();}
+ /* HIB v3.0.3 MENU OCCLUSION GUARD:
+   * A menu, dialog, dropdown, or other explicit interactive surface
+   * takes precedence over underlying video cards. Preserve normal
+   * card recognition through non-interactive decorative overlays.
+   */
+  function hibMenuOccludesCard(x,y){
+   const interactive='[role="menu"],[role="menuitem"],[role="listbox"],[role="option"],[role="dialog"],[aria-modal="true"],select,option,button,input,textarea,[contenteditable="true"],[data-radix-popper-content-wrapper],[data-state="open"][role]';
+   for(const el of document.elementsFromPoint(x,y)){
+    if(!(el instanceof Element))continue;
+    if(el.closest('#hib-rc163-overlay-layer,#hib-rc184-picker,#hib-rc184-shield'))continue;
+    if(el.closest(interactive))return true;
+    if(relevant(el))return false;
+    const r=el.getBoundingClientRect();
+    if(r.width<12||r.height<12)continue;
+    const style=getComputedStyle(el);
+    if(style.pointerEvents==='none'||style.visibility==='hidden')continue;
+    const role=el.getAttribute('role');
+    if(role==='presentation'||role==='none')continue;
+    if(el.matches('[aria-expanded="true"],[aria-haspopup="menu"],[aria-haspopup="listbox"]'))return true;
+   }
+   return false;
+  }
+  function onMove(e){if(picker)return;if(!enabled||inspectMode)return;
+   if(hibMenuOccludesCard(e.clientX,e.clientY)){clearHover();return;}const row=cardAtPoint(e.clientX,e.clientY)||relevant(e.target);setHover(row);if(row)paintOutline();}
  // RC157 / ELEMENT_INSPECTOR: capture the actual hit target, its ancestry,
  // nearby anchors and images, and explicit unmatched reasons in Copy Diagnostics.
  function describe(el){const r=el.getBoundingClientRect();return {tag:el.tagName?.toLowerCase(),id:el.id||'',classes:String(el.className||'').slice(0,220),rect:{x:Math.round(r.x),y:Math.round(r.y),w:Math.round(r.width),h:Math.round(r.height)},pointerEvents:getComputedStyle(el).pointerEvents,position:getComputedStyle(el).position};}
  function onClick(e){if(picker)return;if(!enabled||e.button!==0)return;
+   if(hibMenuOccludesCard(e.clientX,e.clientY))return;
   const row=cardAtPoint(e.clientX,e.clientY)||relevant(e.target);
   if(inspectMode){e.preventDefault();e.stopImmediatePropagation();const el=e.target,ancestry=[];
    for(let x=el,i=0;x&&i<9;x=x.parentElement,i++)ancestry.push(describe(x));
@@ -516,7 +549,7 @@ let pickPreviewOk=false,pickSavedReadOnly=false;
    /* ===== END 1A — PHYSICAL CARD SCANNING / DEDUPLICATION ===== */
   /* ===== START 1B — CARD PICKER / USER CARD RULES ===== */
 function pickerHidePreview(){pickPreviewOk=false;for(const item of previewElements)item.outline.remove();previewElements=[];pickMatches=[];}
- function pickerClose(){pickSavedReadOnly=false;pickMode='idle';pickStage=0;pickThumbSelector=null;pickThumbElement=null;pickerShield?.remove();pickerShield=null;removePickerInputGuards();pickerHidePreview();pickOutline.style.display='none';picker?.remove();picker=null;pickTarget=null;pickerHoverTarget=null;pickMatches=[];pickCandidate=null;pickLevel=0;stagedRules=[];suggestedCandidate=null;skippedCandidates=new WeakSet();replaceExisting=false;}
+ function pickerClose(){overlayLayer.style.zIndex='1';pickSavedReadOnly=false;pickMode='idle';pickStage=0;pickThumbSelector=null;pickThumbElement=null;pickerShield?.remove();pickerShield=null;removePickerInputGuards();pickerHidePreview();pickOutline.style.display='none';picker?.remove();picker=null;pickTarget=null;pickerHoverTarget=null;pickMatches=[];pickCandidate=null;pickLevel=0;stagedRules=[];suggestedCandidate=null;skippedCandidates=new WeakSet();replaceExisting=false;}
  function pickerAncestors(){const arr=[];for(let el=pickTarget;el&&el!==document.body&&arr.length<16;el=el.parentElement)arr.push(el);return arr;}
  // RC199: the automatic inventory already resolves card boundaries. Prefer that
  // exact boundary, but reject a multi-card ancestor (grid/track/section).
@@ -588,6 +621,62 @@ function pickerHidePreview(){pickPreviewOk=false;for(const item of previewElemen
   if(parent)out.push(scope(true)+' > '+tag);
   return [...new Set(out)];
  }
+ /* HIB GLOBAL THUMBNAIL SELECTOR COVERAGE:
+  * Select by coverage rather than accepting the first two matches.
+  * Keep the chosen thumbnail, compare dimensions/media structure,
+  * and penalize unrelated elements without site-specific selectors.
+  */
+ function pickerBestThumbnailSelector(el){
+  if(!el)return '';
+  const rect=el.getBoundingClientRect();
+  const width=rect.width,height=rect.height;
+  if(width<12||height<12)return pickerSelector(el);
+
+  const selectedHasMedia=
+   el.matches('img,video,picture')||
+   !!el.querySelector('img,video,picture');
+
+  let best=null,bestScore=-Infinity,bestValid=0;
+
+  for(const selector of pickerCardCandidates(el)){
+   let matches;
+   try{
+    if(!el.matches(selector))continue;
+    matches=[...document.querySelectorAll(selector)];
+   }catch(_){continue;}
+   if(matches.length>5000)continue;
+
+   let valid=0,bad=0;
+   for(const node of matches){
+    const r=node.getBoundingClientRect();
+    if(r.width<12||r.height<12)continue;
+
+    const similar=
+     r.width>=width*.68&&r.width<=width*1.47&&
+     r.height>=height*.68&&r.height<=height*1.47;
+
+    const hasMedia=
+     node.matches('img,video,picture')||
+     !!node.querySelector('img,video,picture');
+
+    if(similar&&hasMedia===selectedHasMedia)valid++;
+    else bad++;
+   }
+
+   if(!valid)continue;
+   const score=valid*4-bad*7;
+   if(score>bestScore||(score===bestScore&&valid>bestValid)){
+    best=selector;bestScore=score;bestValid=valid;
+   }
+  }
+
+  const result=best||pickerSelector(el);
+  console.info('[HIB PICKER THUMBNAIL COVERAGE]',{
+   selector:result,similarMatches:bestValid,
+   selectedSize:[Math.round(width),Math.round(height)]
+  });
+  return result;
+ }
  function pickerBestCardSelector(el){
   const thumb=pickThumbSelector;if(!el||!thumb)return pickerSelector(el);
   let best=null,bestScore=-Infinity;
@@ -601,17 +690,83 @@ function pickerHidePreview(){pickPreviewOk=false;for(const item of previewElemen
   return best||pickerSelector(el);
  }
  function pickerMessage(message){const n=picker?.querySelector('#hibpick-instructions');if(n)n.textContent=message;}
- function pickerButtons(){if(!picker)return;const show=(act,visible)=>{const b=picker.querySelector('[data-act="'+act+'"]');if(b)b.style.display=visible?'inline-block':'none';};
-  show('next',pickMode==='thumbnail'&&!!pickThumbElement);show('back',pickMode==='card');show('save-card',pickMode==='card');
-  show('add-type',pickMode==='review'||pickMode==='thumbnail');const changed=(!!picker.querySelector('#hibpick-dedupe')?.checked!==pickerDedupeOriginal)||(!!picker.querySelector('#hibpick-video-block')?.checked!==pickerVideoOriginal);show('finish',(pickMode==='review'&&(stagedRules.length>0||replaceExisting||changed))||(pickMode==='thumbnail'&&(stagedRules.length>0||changed)));show('skip',pickMode==='thumbnail'&&stagedRules.length>0);
-  show('up',pickMode==='card');show('down',pickMode==='card');show('preview',pickMode==='review'||pickMode==='card'||pickMode==='thumbnail');
+/* HIB PICKER WORKFLOW V303:
+ * Stages are review, thumbnail, card.
+ * Only Next moves thumbnail -> card; only Back reverses it.
+ * Find/Add stays disabled during an active manual operation.
+ */
+function pickerButtons(){
+ if(!picker)return;
+ const show=(name,visible)=>{
+  const btn=picker.querySelector('[data-act="'+name+'"]');
+  if(btn)btn.style.display=visible?'inline-block':'none';
+ };
+ const selected=!!pickThumbElement;
+ const manual=pickMode==='thumbnail'||pickMode==='card';
+ const changed=
+  (!!picker.querySelector('#hibpick-dedupe')?.checked!==pickerDedupeOriginal)||
+  (!!picker.querySelector('#hibpick-video-block')?.checked!==pickerVideoOriginal);
+
+ show('next',pickMode==='thumbnail'&&selected);
+ show('back',pickMode==='card');
+ show('save-card',pickMode==='card');
+ show('up',manual&&selected);
+ show('down',manual&&selected);
+ show('preview',true);
+ show('add-type',true);
+ show('skip',pickMode==='thumbnail'&&stagedRules.length>0);
+ show('finish',pickMode==='review'&&
+  (stagedRules.length>0||replaceExisting||changed));
+
+ const add=picker.querySelector('[data-act="add-type"]');
+ if(add){
+  add.disabled=pickMode!=='review';
+  add.style.opacity=add.disabled?'0.45':'1';
+  add.style.cursor=add.disabled?'not-allowed':'pointer';
  }
+}
  function pickUpdate(){if(!picker||!pickTarget)return;pickLevel=Math.min(pickLevel,pickerMaxLevel());const el=pickerAncestors()[pickLevel];if(!el)return;positionOverlay(el,pickOutline);pickCandidate=pickMode==='card'&&pickThumbSelector?pickerBestCardSelector(el):pickerSelector(el);picker.querySelector('#hibpick-selector').textContent=pickCandidate;picker.querySelector('#hibpick-level').textContent='Selection '+(pickLevel+1)+' / '+pickerAncestors().length+' — '+el.tagName.toLowerCase();}
- function chooseElement(el){if(!(el instanceof Element)||el.closest('#hib-rc184-picker,#hib-rc163-overlay-layer,#hib-rc184-shield'))return;
-  if(pickMode!=='thumbnail'){picker.querySelector('#hibpick-count').textContent='Use Next before adjusting the full-card boundary.';return;}
-  pickSavedReadOnly=false;pickThumbElement=el;pickThumbSelector=pickerSelector(el);pickTarget=el;pickerHoverTarget=el;pickLevel=0;pickStage=1;pickerHidePreview();pickUpdate();
-  pickerMessage('Thumbnail selected. Click Next to select the full card, then use Up/Down if needed.');picker.querySelector('#hibpick-count').textContent='Thumbnail selected: '+pickThumbSelector;pickerButtons();
+function chooseElement(el){
+ if(!(el instanceof Element)||
+    el.closest('#hib-rc184-picker,#hib-rc163-overlay-layer,#hib-rc184-shield'))
+  return;
+ if(pickMode!=='thumbnail')return;
+
+ // No manual rule is needed for an automatically detected card.
+ const automatic=inventory.some(r=>
+  !r.manual&&r.el?.isConnected&&
+  (r.el===el||r.el.contains(el)));
+
+ const staged=stagedRules.some(r=>{
+  try{
+   return !!el.closest(r.selector)||
+    el.matches(r.selector)||
+    !!el.querySelector(r.selector);
+  }catch(_){return false;}
+ });
+
+ if(automatic||staged){
+  picker.querySelector('#hibpick-count').textContent=
+   'Already detected or configured. Select a missing card type.';
+  return;
  }
+
+ pickSavedReadOnly=false;
+ pickThumbElement=el;
+ pickThumbSelector=pickerBestThumbnailSelector(el);
+ pickTarget=el;
+ pickerHoverTarget=el;
+ pickLevel=0;
+ pickStage=1;
+ pickOutline.style.border='2px dashed #ffd42a';
+ pickUpdate();
+ pickerButtons();
+ previewPicker();
+ pickerMessage(
+  'Thumbnail selected. Yellow outlines mark thumbnails. '+
+  'Up/Down adjusts the level; Next enters card selection.'
+ );
+}
  function pickerUnderlying(x,y){if(!pickerShield)return null;const oldShield=pickerShield.style.pointerEvents,oldOverlay=overlayLayer.style.pointerEvents;pickerShield.style.pointerEvents='none';overlayLayer.style.pointerEvents='none';let hit=null;
   try{hit=document.elementsFromPoint(x,y).find(el=>el instanceof Element&&!el.closest('#hib-rc184-picker,#hib-rc163-overlay-layer,#hib-rc184-shield')&&el!==document.body&&el!==document.documentElement)||null;}
   finally{pickerShield.style.pointerEvents=oldShield;overlayLayer.style.pointerEvents=oldOverlay;}return hit;
@@ -622,41 +777,148 @@ function pickerHidePreview(){pickPreviewOk=false;for(const item of previewElemen
    thumbs=[...document.querySelectorAll(rule.thumbnailSelector)].filter(el=>cards.some(card=>card===el||card.contains(el)));}catch(_){}
   return {cards,thumbs};
  }
- function previewPicker(){if(!picker)return;pickerHidePreview();const rules=(pickMode==='review'||pickMode==='thumbnail')?stagedRules:pickMode==='card'?[{selector:pickCandidate,thumbnailSelector:pickThumbSelector}]:[];
-  // RC235: Automatic-only preview is valid; continue to inventory overlay rendering even with no staged rules.
-  let nc=0,nt=0;for(const rule of rules){if(!rule.selector||!rule.thumbnailSelector)continue;const {cards,thumbs}=pairsFor(rule);nc+=cards.length;nt+=thumbs.length;
-   for(const [items,color,width] of [[cards,'#00dfff',4],[thumbs,'#ffd42a',4]])for(const el of items.slice(0,PREVIEW_LIMIT)){
-    const o=document.createElement('div');o.dataset.hibRc184Preview='1';Object.assign(o.style,{position:'absolute',pointerEvents:'none',boxSizing:'border-box',border:width+'px dashed '+color});
-    overlayLayer.appendChild(o);previewElements.push({el,outline:o});positionOverlay(el,o);
-   }
+/* Review: existing automatic/staged cards have both outlines.
+ * Thumbnail stage: new manual type has yellow outlines only.
+ * Card stage: new manual type has yellow and cyan outlines.
+ */
+function previewPicker(){
+ if(!picker)return;
+ pickerHidePreview();
+
+ const seen=new Map();
+ let nc=0,nt=0;
+
+ function draw(el,color,width){
+  if(!el?.isConnected||previewElements.length>=PREVIEW_LIMIT*4)return;
+  let types=seen.get(el);
+  if(!types){
+   types=new Set();
+   seen.set(el,types);
   }
-  if(pickMode==='review'||pickMode==='thumbnail'){
-   for(const row of inventory.filter(r=>!r.manual).slice(0,PREVIEW_LIMIT)){
-    if(!row.el?.isConnected||pickerMultiCard(row.el))continue;
-    const o=document.createElement('div');o.dataset.hibRc184Preview='1';Object.assign(o.style,{position:'absolute',pointerEvents:'none',boxSizing:'border-box',border:'4px dashed #00dfff'});
-    overlayLayer.appendChild(o);previewElements.push({el:row.el,outline:o});positionOverlay(row.el,o);nc++;
-    const img=row.el.querySelector('img');if(img){const i=document.createElement('div');i.dataset.hibRc184Preview='1';Object.assign(i.style,{position:'absolute',pointerEvents:'none',boxSizing:'border-box',border:'4px dashed #ffd42a'});overlayLayer.appendChild(i);previewElements.push({el:img,outline:i});positionOverlay(img,i);nt++;}
-   }
+  const key=color+':'+width;
+  if(types.has(key))return;
+  types.add(key);
+
+  const o=document.createElement('div');
+  o.dataset.hibRc184Preview='1';
+  Object.assign(o.style,{
+   position:'absolute',pointerEvents:'none',
+   boxSizing:'border-box',border:width+'px dashed '+color
+  });
+  overlayLayer.appendChild(o);
+  previewElements.push({el,outline:o});
+  positionOverlay(el,o);
+  if(color==='#00dfff')nc++;
+  else nt++;
+ }
+
+ // Already saved or staged manual rules.
+ for(const rule of stagedRules){
+  if(!rule.selector||!rule.thumbnailSelector)continue;
+  const matched=pairsFor(rule);
+  for(const el of matched.cards.slice(0,PREVIEW_LIMIT))
+   draw(el,'#00dfff',4);
+  for(const el of matched.thumbs.slice(0,PREVIEW_LIMIT))
+   draw(el,'#ffd42a',2);
+ }
+
+ // Existing automatic detection.
+ for(const row of inventory.filter(r=>!r.manual).slice(0,PREVIEW_LIMIT)){
+  if(!row.el?.isConnected||pickerMultiCard(row.el))continue;
+  draw(row.el,'#00dfff',4);
+  const img=row.el.querySelector('img');
+  if(img)draw(img,'#ffd42a',2);
+ }
+
+ // The new manual type is yellow-only until Next is pressed.
+ if(pickThumbElement&&pickThumbSelector&&
+    (pickMode==='thumbnail'||pickMode==='card')){
+  let thumbs=[];
+  try{
+   thumbs=[...document.querySelectorAll(pickThumbSelector)];
+  }catch(_){}
+  for(const el of thumbs.slice(0,PREVIEW_LIMIT))
+   draw(el,'#ffd42a',2);
+
+  if(pickMode==='card'&&pickCandidate){
+   const matched=pairsFor({
+    selector:pickCandidate,
+    thumbnailSelector:pickThumbSelector
+   });
+   for(const el of matched.cards.slice(0,PREVIEW_LIMIT))
+    draw(el,'#00dfff',4);
   }
-  if(nc&&nt){pickPreviewOk=true;pickerMessage(pickMode==='review'||pickMode==='thumbnail'?'Final Preview: automatic and staged thumbnail (yellow) and card (cyan) boundaries are displayed. No changes are saved until Finish & Save Site.':'Preview is optional. If the yellow thumbnails and cyan cards look right, select Save Card.');}
-  picker.querySelector('#hibpick-count').textContent='Preview: '+nt+' thumbnails (yellow), '+nc+' cards (cyan).';
  }
- function nextPicker(){if(pickMode!=='thumbnail'||!pickThumbElement)return;pickMode='card';pickStage=2;
-  // RC433: Next KEEPS the layer you are on (selecting a thumbnail puts you on layer 1). It never jumps to an "automatic" or remembered layer: the
-  // user presses Up from the thumbnail to the card boundary. (Earlier versions jumped to the auto-detected card, a remembered level or a saved rule's
-  // level, which could land on layer 15 and forced pressing Down many times.)
-  pickLevel=Math.min(Math.max(0,pickLevel),pickerMaxLevel());pickUpdate();
-  pickerMessage('Stage 2: Use Up until the outline fits one complete card (you start on the thumbnail layer). If the thumbnail is the entire card, leave it unchanged. Preview is optional; click Save Card.');pickerButtons();
- }
- function suggestNextType(){scan();const covered=el=>stagedRules.some(rule=>{try{return !!el.closest(rule.selector)||el.matches(rule.selector)||!!el.querySelector(rule.selector);}catch(_){return false;}});
-  const candidates=inventory.map(row=>row.el).filter(el=>el.isConnected&&!covered(el)&&!skippedCandidates.has(el)&&el.getBoundingClientRect().width>=40&&el.getBoundingClientRect().height>=40);
-  const example=candidates.find(el=>{const ss=pickerSelector(el);try{return document.querySelectorAll(ss).length>=2;}catch(_){return false;}})||candidates[0];
-  suggestedCandidate=example||null;pickMode='thumbnail';pickStage=1;pickTarget=null;pickThumbElement=null;pickThumbSelector=null;pickCandidate=null;pickLevel=0;pickOutline.style.display='none';pickerHidePreview();
-  if(example){positionOverlay(example,pickOutline);pickerMessage('Another possible card layout is highlighted. Click its thumbnail, then Next. You can Skip This Type or Finish & Save Site.');picker.querySelector('#hibpick-count').textContent='Staged card types: '+stagedRules.length+'. Candidate found; confirm it is a different layout.';}
-  else{pickerMessage('No unconfigured card type was suggested automatically. Click the thumbnail of any missing card to teach HIB another layout, then click Next. Existing saved types are preserved.');picker.querySelector('#hibpick-count').textContent='Staged card types: '+stagedRules.length+'. Manual selection is available.';}
-  pickerButtons();
- }
- function addCardType(){pickSavedReadOnly=false;pickerHidePreview();suggestNextType();picker.querySelector('#hibpick-level').textContent='Add card type — Select thumbnail';}
+
+ pickPreviewOk=nt>0;
+ picker.querySelector('#hibpick-count').textContent=
+  'Preview: '+nt+' thumbnails (yellow), '+nc+' cards (cyan).';
+}
+function nextPicker(){
+ if(pickMode!=='thumbnail'||!pickThumbElement)return;
+ pickMode='card';
+ pickStage=2;
+ pickLevel=Math.min(pickLevel+1,pickerMaxLevel());
+ pickOutline.style.border='4px dashed #00dfff';
+ pickUpdate();
+ pickerButtons();
+ previewPicker();
+ pickerMessage(
+  'Card selection: one level outward. '+
+  'Use Up/Down to adjust, then Save Card.'
+ );
+}
+function suggestNextType(){
+ pickMode='thumbnail';
+ pickStage=1;
+ pickTarget=null;
+ pickThumbElement=null;
+ pickThumbSelector=null;
+ pickCandidate=null;
+ pickLevel=0;
+ suggestedCandidate=null;
+ pickerHoverTarget=null;
+ pickOutline.style.border='2px dashed #ffd42a';
+ pickOutline.style.display='none';
+ if(pickerShield)pickerShield.style.pointerEvents='auto';
+ pickerButtons();
+ previewPicker();
+ picker.querySelector('#hibpick-level').textContent=
+  'Add card type — Select thumbnail';
+ pickerMessage(
+  'Choose an undetected thumbnail. '+
+  'Use Up/Down to adjust; press Next for the card boundary.'
+ );
+}
+
+function addCardType(){
+ if(pickMode!=='review')return;
+ pickSavedReadOnly=false;
+ suggestNextType();
+}
+
+function pickerReturnToReview(){
+ pickMode='review';
+ pickStage=0;
+ pickSavedReadOnly=true;
+ pickTarget=null;
+ pickThumbElement=null;
+ pickThumbSelector=null;
+ pickCandidate=null;
+ pickerHoverTarget=null;
+ suggestedCandidate=null;
+ pickLevel=0;
+ pickOutline.style.display='none';
+ if(pickerShield)pickerShield.style.pointerEvents='none';
+ picker.querySelector('#hibpick-level').textContent=
+  'Automatic card review';
+ pickerButtons();
+ previewPicker();
+ pickerMessage(
+  'Detected cards are previewed automatically. '+
+  'Use Find / Add Card Type to add a missing layout.'
+ );
+}
  function saveCard(){if(pickMode!=='card'||!pickTarget||!pickThumbSelector)return;const full=pickerAncestors()[pickLevel];if(!full?.contains(pickThumbElement))return;
   if(pickerMultiCard(full)){picker.querySelector('#hibpick-count').textContent='Refusing multi-video carousel/grid selection. Select one individual card.';return;}
   const rule={selector:pickCandidate,thumbnailSelector:pickThumbSelector,type:'Learned cards',created:new Date().toISOString()};
@@ -664,7 +926,7 @@ function pickerHidePreview(){pickPreviewOk=false;for(const item of previewElemen
   // Same DOM element for both selectors is explicitly valid (two selectors on one card element).
   stagedRules=stagedRules.filter(r=>r.selector!==rule.selector);stagedRules.push(rule);
   pickerRememberedCardLevel=pickLevel;   // RC425: the next card type starts on the layer that was just saved (not only after Up/Down)
-  log('PICKER_RULE_STAGED',{selector:rule.selector,thumbnailSelector:rule.thumbnailSelector,cards:matched.cards.length});suggestNextType();
+  log('PICKER_RULE_STAGED',{selector:rule.selector,thumbnailSelector:rule.thumbnailSelector,cards:matched.cards.length});pickerReturnToReview();
  }
  async function saveSite(){const dedupeChoice=!!picker.querySelector('#hibpick-dedupe')?.checked;const dedupeChanged=dedupeChoice!==pickerDedupeOriginal;const videoChoice=!!picker.querySelector('#hibpick-video-block')?.checked;const videoChanged=videoChoice!==pickerVideoOriginal;if(!stagedRules.length&&!replaceExisting&&!dedupeChanged&&!videoChanged){picker.querySelector('#hibpick-count').textContent='No changes to save.';return;}
   if(!stagedRules.length&&replaceExisting&&!confirm('Save zero manual card rules for this site? Automatic detection will remain active.'))return;
@@ -728,7 +990,7 @@ function pickerHidePreview(){pickPreviewOk=false;for(const item of previewElemen
   pickMode='review';pickStage=3;pickSavedReadOnly=true;pickerMessage('Existing card settings loaded ('+stagedRules.length+' type(s)). Click Preview to inspect them, Find / Add Card Type to teach a missing layout, or Clear Site Settings to replace all rules.');
   picker.querySelector('#hibpick-level').textContent='Saved site configuration';picker.querySelector('#hibpick-count').textContent='Preview is read-only. Existing rules remain unchanged.';pickerButtons();return true;
  }
- function startPicker(){if(picker)return {ok:true};inspectMode=false;clearHover();picker=document.createElement('div');picker.id='hib-rc184-picker';
+ function startPicker(){if(picker)return {ok:true};overlayLayer.style.zIndex='2147483646';inspectMode=false;clearHover();picker=document.createElement('div');picker.id='hib-rc184-picker';
   Object.assign(picker.style,{all:'initial',display:'block',position:'fixed',right:'15px',bottom:'15px',width:'min(390px, calc(100vw - 30px))',maxHeight:'calc(100dvh - 30px)',overflowY:'auto',overflowX:'hidden',overscrollBehavior:'contain',boxSizing:'border-box',padding:'12px',background:'#152333',color:'#fff',border:'1px solid #46dbfe',borderRadius:'8px',zIndex:'2147483647',font:'13px/1.45 system-ui,sans-serif',boxShadow:'0 3px 25px #0009'});
   picker.innerHTML='<b>HIB RC237 — Site Card Settings</b><p id="hibpick-instructions">Click a thumbnail image to begin. Existing site rules load automatically.</p><div id="hibpick-level">Stage 1 / 2 — Thumbnail</div><code id="hibpick-selector" style="display:block;white-space:normal;word-break:break-all;margin:8px 0"></code><div id="hibpick-count"></div><label style="display:block;margin:8px 0"><input type="checkbox" id="hibpick-dedupe"> Block duplicate video links automatically (match by title, site-wide)</label><label style="display:block;margin:8px 0"><input type="checkbox" id="hibpick-video-block"> Block real video playback inside gallery thumbnails (site-wide)</label><button data-act="up">Up</button> <button data-act="down">Down</button> <button data-act="back">Back</button> <button data-act="next">Next</button> <button data-act="preview">Preview Detected Cards</button> <button data-act="add-type">Find / Add Card Type</button> <button data-act="save-card">Save Card</button> <button data-act="skip">Skip This Type</button> <button data-act="finish">Finish &amp; Save Site</button> <button data-act="cancel">Cancel</button> <button data-act="reset">Clear Site Settings</button>';
   // RC229: The host site's CSS must never reposition or overlap picker children.
@@ -763,10 +1025,10 @@ function pickerHidePreview(){pickPreviewOk=false;for(const item of previewElemen
    if(btn&&picker.contains(btn)){btn.style.backgroundColor='#172435';
     setTimeout(()=>{if(btn.isConnected&&!btn.disabled){btn.style.backgroundColor='#34455d';delete btn.dataset.hibPressed;}},140);}
   },true);
-  picker.addEventListener('click',e=>{const target=e.target instanceof Element?e.target.closest('button[data-act]'):null;const a=target?.dataset?.act;if(!a||!picker.contains(target))return;e.stopPropagation();const preservedScroll=picker.scrollTop;const preservePosition=['up','down','next','back','preview','add-type'].includes(a);try{if(a==='cancel')pickerClose();else if(a==='next')nextPicker();else if(a==='back'&&pickMode==='card'){pickMode='thumbnail';pickStage=1;pickerHidePreview();pickerMessage('Change your thumbnail selection or click Next to use the current one.');pickerButtons();}
-   else if(a==='up'&&pickMode==='card'){pickLevel=Math.min(pickLevel+1,pickerMaxLevel());if(!pickerMultiCard(pickerAncestors()[pickLevel]))pickerRememberedCardLevel=pickLevel;pickerHidePreview();pickUpdate();}
-   else if(a==='down'&&pickMode==='card'){pickLevel=Math.max(0,pickLevel-1);pickerRememberedCardLevel=pickLevel;pickerHidePreview();pickUpdate();}
-   else if(a==='preview')previewPicker();else if(a==='add-type')addCardType();else if(a==='save-card')saveCard();else if(a==='skip'){if(suggestedCandidate)skippedCandidates.add(suggestedCandidate);suggestNextType();}
+  picker.addEventListener('click',e=>{const target=e.target instanceof Element?e.target.closest('button[data-act]'):null;const a=target?.dataset?.act;if(!a||!picker.contains(target))return;e.stopPropagation();const preservedScroll=picker.scrollTop;const preservePosition=['up','down','next','back','preview','add-type'].includes(a);try{if(a==='cancel'){if(pickMode==='review')pickerClose();else pickerReturnToReview();}else if(a==='next')nextPicker();else if(a==='back'&&pickMode==='card'){pickMode='thumbnail';pickStage=1;pickOutline.style.border='2px dashed #ffd42a';pickUpdate();pickerButtons();previewPicker();pickerMessage('Thumbnail stage restored. Press Next when ready.');}
+   else if(a==='up'&&(pickMode==='card'||(pickMode==='thumbnail'&&pickThumbElement))){pickLevel=Math.min(pickLevel+1,pickerMaxLevel());if(!pickerMultiCard(pickerAncestors()[pickLevel]))pickerRememberedCardLevel=pickLevel;pickerHidePreview();pickUpdate();previewPicker();}
+   else if(a==='down'&&(pickMode==='card'||(pickMode==='thumbnail'&&pickThumbElement))){pickLevel=Math.max(0,pickLevel-1);pickerRememberedCardLevel=pickLevel;pickerHidePreview();pickUpdate();previewPicker();}
+   else if(a==='preview')previewPicker();else if(a==='add-type'&&pickMode==='review')addCardType();else if(a==='save-card')saveCard();else if(a==='skip'){if(suggestedCandidate)skippedCandidates.add(suggestedCandidate);suggestNextType();}
    else if(a==='finish')saveSite().catch(x=>picker.querySelector('#hibpick-count').textContent='Save failed: '+String(x));
    else if(a==='reset')clearSiteSettings().catch(x=>picker.querySelector('#hibpick-count').textContent='Reset failed: '+String(x));}finally{if(preservePosition&&picker?.isConnected){picker.scrollTop=preservedScroll;requestAnimationFrame(()=>{if(picker?.isConnected)picker.scrollTop=preservedScroll;});}}});
   const videoToggle=picker.querySelector('#hibpick-video-block');pickerVideoOriginal=siteVideoBlock;videoToggle.checked=pickerVideoOriginal;videoToggle.addEventListener('change',()=>{pickerMessage('Gallery video blocking is site-wide; click Finish & Save Site. No manual card selection needed.');pickerButtons();});const toggle=picker.querySelector('#hibpick-dedupe');pickerDedupeOriginal=siteDedupe===null?learnedRules.some(r=>r.blockDuplicates===true):siteDedupe;toggle.checked=pickerDedupeOriginal;toggle.addEventListener('change',()=>{pickerMessage('Duplicate blocking is a site-wide setting. Click Finish & Save Site; no manual card selection is required.');pickerButtons();});
@@ -774,7 +1036,7 @@ function pickerHidePreview(){pickPreviewOk=false;for(const item of previewElemen
   for(const type of ['pointerdown','pointerup','mousedown','mouseup','click','auxclick','dblclick','contextmenu','touchstart','touchend'])pickerShield.addEventListener(type,e=>{if(e.cancelable)e.preventDefault();e.stopImmediatePropagation();e.stopPropagation();if(type==='click'&&(!('button'in e)||e.button===0)){const el=pickerUnderlying(e.clientX,e.clientY)||pickerHoverTarget;if(el)chooseElement(el);else picker.querySelector('#hibpick-count').textContent='No webpage element at that point';}},{capture:true,passive:false});
   pickerShield.addEventListener('pointermove',pickerTrack,{passive:true});pickerShield.addEventListener('pointerover',pickerTrack,{passive:true});
   document.documentElement.appendChild(pickerShield);document.documentElement.appendChild(picker);overlayLayer.appendChild(pickOutline);
-  if(!pickerLoadSaved()){pickMode='thumbnail';pickStage=1;pickerMessage('Click Preview Detected Cards to inspect automatic cyan card and yellow thumbnail outlines (read-only). Use Find / Add Card Type for missing layouts. Settings are saved only with Finish & Save Site.');picker.querySelector('#hibpick-level').textContent='Stage 1 / 2 — Thumbnail';picker.querySelector('#hibpick-count').textContent='No manual rules saved. Preview is available for all automatically detected cards.';pickerButtons();}return {ok:true};
+  pickerLoadSaved();pickerReturnToReview();return {ok:true};
  }
  // ================== CARD PICKER END — RC186 ====================
    /* ===== END 1B — CARD PICKER / USER CARD RULES ===== */

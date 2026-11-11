@@ -1348,22 +1348,28 @@ async function inspectDlsite(
       });
     }
 
+    /* 3.0.7.14: ONE picture per number. The page lists the same sample picture several times under different addresses (modpub / resize paths,
+     * .jpg / .webp, protocol or query differences), which showed 21 pictures for 11. The best address of each number is kept: the original-size path
+     * (/modpub/), not a /resize/ copy, a jpg / png / jpeg before a webp / avif; ties keep the first one found. */
     const unique =
       new Map();
+
+    const quality = url => {
+      const u = url.toUpperCase();
+      return (u.includes("/MODPUB/") ? 4 : 0) +
+        (u.includes("/RESIZE/") ? -4 : 0) +
+        (/\.(?:JPG|JPEG|PNG)(?:[?#]|$)/.test(u) ? 2 : 0) +
+        (u.includes("?") ? -1 : 0);
+    };
 
     for (
       const item of
       gallery
     ) {
-      if (
-        !unique.has(
-          item.url
-        )
-      ) {
-        unique.set(
-          item.url,
-          item
-        );
+      const key = "n" + item.order;
+      const have = unique.get(key);
+      if (!have || quality(item.url) > quality(have.url)) {
+        unique.set(key, item);
       }
     }
 
@@ -7360,7 +7366,7 @@ async function hibImgSync() {
     try {
       hibImgRegs.set(h, await browser.contentScripts.register({
         matches: ["https://" + h + "/*", "https://www." + h + "/*", "http://" + h + "/*", "http://www." + h + "/*"],
-        js: [{ file: "hib_img_content.js" }],
+        js: [{ file: "hib_img_collect.js" }, { file: "hib_img_content.js" }],
         runAt: "document_idle"
       }));
     } catch (e) { console.warn("[HIB image] register failed", h, e); }
@@ -7374,6 +7380,28 @@ browser.storage.onChanged.addListener((ch, area) => {
   hibImgSyncTimer = setTimeout(hibImgSync, 300);
 });
 hibImgSync();
+/* ===== IMAGE SECTION - SELF-HEAL (new in 3.0.7.33) =====
+ * hib-img-ensure: asked by a page script (hib_reddit_video.js, which every Reddit page has) when the HIB image/gallery script is NOT in the page although the site is an image site
+ * (the page was opened before the site was added, or before the registrations were made after an update / restart). The two image scripts are then put into that tab now, once.
+ * Answers {ok, injected} or {ok:false, why}. */
+browser.runtime.onMessage.addListener((message, sender) => {
+  if (!message || message.type !== "hib-img-ensure") return undefined;
+  return (async () => {
+    const tab = sender && sender.tab;
+    if (!tab || typeof tab.id !== "number" || sender.frameId) return { ok: false, why: "no tab" };
+    let host = ""; try { const u = new URL(String(tab.url)); if (!/^https?:$/.test(u.protocol)) return { ok: false, why: "not a web page" }; host = hibImgNorm(u.hostname); } catch (e) { return { ok: false, why: "bad url" }; }
+    let sites = {}; try { sites = (await browser.storage.local.get("hibImageSiteHosts")).hibImageSiteHosts || {}; } catch (e) {}
+    const listed = Object.entries(sites).filter(([, v]) => v === true).map(([k]) => hibImgNorm(k));
+    if (!listed.includes(host)) return { ok: false, why: "not an image site", host, imageSites: listed };
+    try {
+      const have = await browser.tabs.executeScript(tab.id, { code: "typeof window.__hibImgCollect", runAt: "document_idle" });
+      if (have && have[0] === "function") return { ok: true, injected: false, why: "already there" };
+      await browser.tabs.executeScript(tab.id, { file: "hib_img_collect.js", runAt: "document_idle" });
+      await browser.tabs.executeScript(tab.id, { file: "hib_img_content.js", runAt: "document_idle" });
+      return { ok: true, injected: true, host };
+    } catch (e) { return { ok: false, why: "inject failed: " + String(e).slice(0, 120) }; }
+  })();
+});
 /* ===== IMAGE SECTION - SITE-DOWN PROBE (new in rc386) =====
  * hib-img-probe-site {url}: one plain request (8 s limit) to the wrapper address. down = no answer at all, or 502/503/504/520-530 (Cloudflare "origin down"). */
 /* START SITE-DOWN MEMORY: a host the probe found down is remembered for 60 s. The generic resolver neither opens a helper tab for it nor keeps polling one it already
@@ -7398,6 +7426,106 @@ window.hibImgIsDown = url => {
   return false;
 };
 /* END SITE-DOWN MEMORY */
+/* ===== REDDIT / REDGIFS VIDEO SOURCE (new in 3.0.7.29) =====
+ * hib-redgifs-source {url}: a redgifs.com/watch/<id> (or /ifr/<id>) address -> the video file for the HIB player, through RedGIFs' own public API (a temporary token, then
+ * the gif's data). Answers {ok, url, sd, poster}. The token and each answer are kept for a while. Nothing else is read. */
+let hibRgToken = null;
+const hibRgCache = new Map();
+async function hibRgAuth(force) {
+  if (!force && hibRgToken && Date.now() - hibRgToken.t < 20 * 60000) return hibRgToken.v;
+  const r = await fetch("https://api.redgifs.com/v2/auth/temporary", { credentials: "omit" });
+  if (!r.ok) throw new Error("auth " + r.status);
+  const j = await r.json();
+  hibRgToken = { v: String(j && j.token || ""), t: Date.now() };
+  if (!hibRgToken.v) throw new Error("no token");
+  return hibRgToken.v;
+}
+async function hibRgViaApi(id) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const token = await hibRgAuth(attempt > 0);
+      const r = await fetch("https://api.redgifs.com/v2/gifs/" + id, { credentials: "omit", headers: { Authorization: "Bearer " + token } });
+      if (r.status === 401 || r.status === 403) { hibRgToken = null; continue; }
+      if (!r.ok) return { error: "api " + r.status };
+      const j = await r.json(), u = (j && j.gif && j.gif.urls) || {};
+      const hd = String(u.hd || ""), sd = String(u.sd || "");
+      const pick = /^https:\/\//.test(hd) ? hd : /^https:\/\//.test(sd) ? sd : "";
+      if (!pick) return { error: "no file" };
+      return { ok: true, url: pick, sd: /^https:\/\//.test(sd) ? sd : "", poster: String(u.poster || u.thumbnail || "") };
+    } catch (e) { if (attempt) return { error: String(e).slice(0, 100) }; }
+  }
+  return { error: "api refused" };
+}
+browser.runtime.onMessage.addListener(message => {
+  if (!message || message.type !== "hib-redgifs-source") return undefined;
+  return (async () => {
+    let id = "", page = "";
+    try { const u = new URL(String(message.url)); if (/(^|\.)redgifs\.com$/i.test(u.hostname)) { const m = /\/(?:watch|ifr|i)\/([a-z0-9]+)/i.exec(u.pathname); if (m) { id = m[1].toLowerCase(); page = "https://www.redgifs.com/watch/" + id; } } } catch (e) {}
+    if (!id) return { ok: false, error: "not a redgifs address" };
+    const hit = hibRgCache.get(id);
+    if (hit && Date.now() - hit.t < 10 * 60000) return hit.r;
+    let res = await hibRgViaApi(id), via = "api";
+    if (!res.ok) {                                        /* the API said no: HIB's own generic page resolver (reads the page's og:video) - no autoplay permission needed */
+      const apiError = res.error;
+      try {
+        const g = await hibV213ResolveGeneric(hibV213NormalizeUrl(page));
+        const f = g && g.ok ? String(g.fullUrl || "") : "";
+        if (/^https:\/\/[^?#]+\.(?:mp4|webm|m3u8)(?:[?#]|$)/i.test(f)) { res = { ok: true, url: f, sd: "", poster: "" }; via = "generic"; }
+        else res = { ok: false, error: apiError + "; generic: " + String(g && g.error || "no file").slice(0, 80) };
+      } catch (e) { res = { ok: false, error: apiError + "; generic: " + String(e).slice(0, 80) }; }
+    }
+    res.via = via;
+    if (res.ok) hibRgCache.set(id, { t: Date.now(), r: res });
+    return res;
+  })();
+});
+/* ===== IMAGE SECTION - DYNAMIC GALLERY SEARCH (new in 3.0.7.18) =====
+ * hib-img-dynamic-gallery {url}: the linked page (same site as the asking image-site page) is opened in a background tab, so the browser renders it like
+ * any page, and hib_img_collect.js is run in it until the list of pictures stops changing (about 1.8 s without change, 20 s at most). The tab is always closed.
+ * Answers {ok, urls, title}. One search at a time; an answer is kept for 5 minutes. */
+const hibImgDynCache = new Map();
+let hibImgDynChain = Promise.resolve();
+browser.runtime.onMessage.addListener((message, sender) => {
+  if (!message || message.type !== "hib-img-dynamic-gallery") return undefined;
+  const run = async () => {
+    let target, from;
+    try { target = new URL(String(message.url)); from = new URL(String((sender && sender.tab && sender.tab.url) || "")); } catch (e) { return { ok: false, error: "bad url" }; }
+    if (!/^https?:$/.test(target.protocol) || target.origin !== from.origin) return { ok: false, error: "other site" };
+    const key = target.origin + target.pathname + target.search;
+    const hit = hibImgDynCache.get(key);
+    if (hit && Date.now() - hit.t < 300000) return hit.r;
+    let tab = null, best = null, last = "", still = 0;
+    const t0 = Date.now();
+    try {
+      tab = await browser.tabs.create({ url: target.href, active: false });
+      while (Date.now() - t0 < 20000) {
+        await new Promise(r => setTimeout(r, 600));
+        let res = null;
+        try {
+          await browser.tabs.executeScript(tab.id, { file: "hib_img_collect.js", runAt: "document_idle" });
+          const out = await browser.tabs.executeScript(tab.id, { code: "window.__hibImgCollect && window.__hibImgCollect()", runAt: "document_idle" });
+          res = out && out[0];
+        } catch (e) { res = null; }                                  /* tab still loading / not scriptable yet */
+        if (!res || !Array.isArray(res.urls)) continue;
+        const sig = res.urls.join("\n");
+        if (sig === last) still++; else { still = 0; last = sig; }
+        best = res;
+        if (res.urls.length && still >= 3 && res.ready === "complete") break;
+      }
+    } catch (e) {
+      console.warn("[HIB image] dynamic gallery search failed:", e);
+    } finally {
+      if (tab) browser.tabs.remove(tab.id).catch(() => {});
+    }
+    const r = best && best.urls.length ? { ok: true, urls: best.urls.slice(0, 300), title: best.title || "" } : { ok: false, error: "no pictures" };
+    if (r.ok) hibImgDynCache.set(key, { t: Date.now(), r });
+    console.log("[HIB image] dynamic gallery search:", key, r.ok ? r.urls.length + " pictures" : r.error, Math.round((Date.now() - t0) / 100) / 10 + " s");
+    return r;
+  };
+  const p = hibImgDynChain.then(run, run);
+  hibImgDynChain = p.catch(() => {});
+  return p;
+});
 browser.runtime.onMessage.addListener(message => {
   if (!message || message.type !== "hib-img-probe-site") return undefined;
   return (async () => {

@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Host Imagus Bridge",
-  "version": "3.0.3",
+  "version": "3.1.0",
   "description": "Opens full-size pictures and plays videos from the sites you choose, through Imagus Reborn and the HIB player and gallery.",
   "permissions": [
     "<all_urls>",
@@ -24,6 +24,7 @@
       "hib_debug.js",
       "background.js",
       "hib_rc369_cache.js",
+      "hib_rc306_tab_cache.js",
       "hib_rc360_diag_bg.js",
       "hib_download_bg.js",
       "hib_img_background.js"
@@ -119,6 +120,16 @@
       "all_frames": true,
       "js": [
         "hib_rc411_capture_ui.js"
+      ]
+    },
+    {
+      "matches": [
+        "*://*.reddit.com/*"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false,
+      "js": [
+        "hib_reddit_video.js"
       ]
     }
   ]

@@ -458,6 +458,7 @@
    */
   /* One-card trace producer (store: hib_rc360_diag_bg.js). Sent to the background, which keeps only the current card's events in memory. */
   function hibImgTrace(ev, detail) {
+    if (/^GALLERY_/.test(ev) && ev !== "GALLERY_OPEN") { try { console.info("[HIB gallery]", ev, JSON.stringify(detail || {}).slice(0, 300)); } catch (e) {} }   /* gallery steps are also in the console, for pasting */
     try { browser.runtime.sendMessage({ type: "hib-rc360-log", event: "RC386_IMG_" + ev, detail: Object.assign({ t: Math.round(performance.now()) }, detail || {}) }).catch(() => {}); } catch (e) {}
   }
   function hibV285OpenGallery(anchor) {
@@ -475,8 +476,21 @@
 
     urls = Array.from(new Set(urls.filter(url =>
       typeof url === "string" &&
-      /^https:\/\/img\.dlsite\.jp\//i.test(url)
-    ))).slice(0, 100);
+      (anchor.hibAnyHost ? /^https?:\/\//i.test(url) : /^https:\/\/img\.dlsite\.jp\//i.test(url))
+    ))).slice(0, 300);
+
+    /* 3.0.7.14: DLsite lists one sample picture under several addresses (path / extension variants); the same file name stem counts once */
+    if (!anchor.hibAnyHost) {
+      const seenStem = new Set();
+      urls = urls.filter(url => {
+        let stem = "";
+        try { stem = new URL(url).pathname.split("/").pop().replace(/\.[a-z0-9]+$/i, "").toUpperCase(); } catch (e) {}
+        if (!stem) return true;
+        if (seenStem.has(stem)) return false;
+        seenStem.add(stem);
+        return true;
+      });
+    }
 
     if (!urls.length) return;
 
@@ -537,6 +551,8 @@
     });
 
     image.alt = "DLsite gallery image";
+    /* 3.0.7.16: a site stylesheet (lazy-load fades, img rules) must not be able to hide the gallery picture */
+    for (const [k, v] of [["opacity", "1"], ["visibility", "visible"], ["display", "block"], ["filter", "none"], ["transform", "none"]]) image.style.setProperty(k, v, "important");
 
     const counter = document.createElement("div");
 
@@ -595,7 +611,7 @@
       return button;
     };
 
-    let index = 0;
+    let index = Math.max(0, Math.min(urls.length - 1, anchor.hibStart | 0));
     let closed = false;
 
     const render = () => {
@@ -632,6 +648,7 @@
 
       closed = true;
       document.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("wheel", onWheel, true);
       overlay.remove();
       hibV288RestoreImagusLoader();
     };
@@ -662,12 +679,93 @@
 
     document.addEventListener("keydown", onKey, true);
 
-    image.addEventListener("error", () => {
+    let hibAltTried = new Set();
+    /* IMAGE SECTION (3.0.7.13): the gallery window keeps its size (picture inside it is contained, never stretched). The MOUSE WHEEL over the gallery
+     * resizes the whole gallery around its centre, like Imagus Reborn (wheel up = larger, wheel down = smaller); the size stays while you step through the
+     * pictures and is back to normal the next time the gallery opens. The page behind does not scroll while the pointer is over the gallery. */
+    let zoom = 1, baseW = 0, baseH = 0;
+    const applyZoom = () => {
+      if (!baseW) {
+        const cs = getComputedStyle(image);
+        baseW = parseFloat(cs.width) || image.clientWidth; baseH = parseFloat(cs.height) || image.clientHeight;
+      }
+      const w = Math.round(baseW * zoom) + "px", h = Math.round(baseH * zoom) + "px";
+      frame.style.maxWidth = "none"; frame.style.maxHeight = "none";
+      image.style.width = w; image.style.maxWidth = w; image.style.height = h; image.style.maxHeight = h;
+    };
+    const onWheel = event => {
+      if (closed || !(event.target instanceof Node) || !frame.contains(event.target)) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (!baseW) applyZoom();
+      const step = Math.min(3, Math.abs(event.deltaY) / (event.deltaMode === 0 ? 100 : 3)) || 1;
+      zoom = Math.max(0.15, Math.min(6, zoom * Math.pow(1.15, event.deltaY < 0 ? step : -step)));
+      applyZoom();
+    };
+    window.addEventListener("wheel", onWheel, { capture: true, passive: false });
+    overlay.hibOnWheel = onWheel;
+    /* 3.0.7.18: a caller may list a quick (thumbnail) address first and offer the full file as an UPGRADE: anchor.hibUpgrade[address] = [full file, ...].
+     * The picture is shown at once from the quick address; the upgrade is tried in the background and replaces it only when it loads and is larger.
+     * (Some sites no longer serve their full files; then the quick picture simply stays.) */
+    const hibUpTried = new Set();
+    const tryUpgrade = (shownUrl, atIndex) => {
+      const list = anchor.hibUpgrade && anchor.hibUpgrade[shownUrl];
+      if (!Array.isArray(list) || !list.length || hibUpTried.has(shownUrl)) return;
+      hibUpTried.add(shownUrl);
+      const baseW = image.naturalWidth;
+      (async () => {
+        for (const cand of list) {
+          if (closed || index !== atIndex || image.src !== shownUrl) return;
+          const probe = new Image();
+          const ok = await new Promise(res => {
+            const t = setTimeout(() => res(false), 12000);
+            probe.onload = () => { clearTimeout(t); res(true); };
+            probe.onerror = () => { clearTimeout(t); res(false); };
+            probe.src = cand;
+          });
+          hibImgTrace(ok ? "GALLERY_UPGRADE_OK" : "GALLERY_UPGRADE_FAILED", { url: String(cand).slice(0, 300), w: probe.naturalWidth });
+          const removed = /(?:^|\.)imgur\.com$/i.test((() => { try { return new URL(cand).hostname; } catch (e) { return ""; } })()) && probe.naturalWidth === 161 && probe.naturalHeight === 81;   /* imgur's "deleted" picture is no upgrade */
+          if (ok && !removed && !closed && index === atIndex && image.src === shownUrl && probe.naturalWidth >= baseW) { image.src = cand; return; }
+        }
+      })();
+    };
+    image.addEventListener("load", () => {
+      /* 3.0.7.23: a deleted imgur picture does not fail - imgur answers with its own 161 x 81 "If you are looking for an image, it was probably deleted." picture.
+       * That is a failure, not a result: the alternatives are tried (or the counter says it could not load). */
+      try {
+        if (/(?:^|\.)imgur\.com$/i.test(new URL(image.src).hostname) && image.naturalWidth === 161 && image.naturalHeight === 81) {
+          hibImgTrace("GALLERY_IMGUR_REMOVED", { url: String(image.src).slice(0, 200), index });
+          onImgFail();
+          return;
+        }
+      } catch (e) {}
+      counter.textContent = `${index + 1} / ${urls.length}`;
+      hibImgTrace("GALLERY_IMAGE_LOADED", { url: String(image.src).slice(0, 300), index, w: image.naturalWidth, h: image.naturalHeight });
+      tryUpgrade(image.src, index);
+    });
+    const onImgFail = () => {
       console.warn(
         "[HIB v2.1.5] Image load failed:",
         urls[index]
       );
-    });
+      hibImgTrace("GALLERY_IMAGE_FAILED", { url: String(urls[index]).slice(0, 300), index });
+      /* IMAGE SECTION (3.0.7.12): a caller may offer other addresses for the same picture; try each once before giving up */
+      if (typeof anchor.hibAlts === "function") {
+        const tried = urls[index];
+        for (const alt of anchor.hibAlts(tried) || []) {
+          const k = tried + "|" + alt;
+          if (hibAltTried.has(k) || alt === image.src) continue;
+          hibAltTried.add(k);
+          hibImgTrace("GALLERY_IMAGE_RETRY", { url: String(alt).slice(0, 300), index });
+          image.src = alt;
+          return;
+        }
+      }
+      let failHost = "";
+      try { failHost = new URL(image.src).hostname; } catch (e) {}
+      counter.textContent = `${index + 1} / ${urls.length} - could not load${failHost ? " (" + failHost + ")" : ""}`;
+    };
+    image.addEventListener("error", onImgFail);
 
     render();
 
@@ -676,6 +774,278 @@
       productId: anchor.dataset.hibV2ProductId
     });
   }
+
+  /* ===== IMAGE SECTION - GALLERY FOR IMAGE SITES, DYNAMIC SEARCH (new in 3.0.7.18) =====
+   * Runs only on sites marked "Image Site". There the HIB native gallery (arrows, counter, X, wheel resize) REPLACES the gallery Imagus Reborn would open,
+   * opened the HIB way: RIGHT-CLICK. Imagus keeps its normal hover behaviour; the right button takes the picture over (like DLsite). Shift + right-click = browser menu.
+   * No site list. What is found depends on what the pointer is on:
+   *  - a thumbnail that links to ANOTHER page of the same site (post / album / card): that page is opened in a background tab by the HIB image background and
+   *    searched dynamically (hib_img_collect.js, rendered like a normal page, so script-built pages work); every real picture of it is listed;
+   *  - a picture on the page itself (or a thumbnail linking to a picture file): the pictures of the page are collected right here, starting at the clicked one.
+   * Links the older wrapper handlers own (DLsite, imgpv, ouo ...) are left to them.
+   * One built-in shortcut, taken from the Imagus Reborn "Coomer | Kemono | Pawchive" rule: those sites serve a post's pictures through /api/v1/<post path>
+   * (header accept: text/css); the thumbnail is shown first and the full file replaces it when it loads (the sites often no longer serve full files).
+   * Every step is written to the HIB log (RC386_IMG_GALLERY_*). */
+  (function hibImageSiteGallery() {
+    const KEMONO = /^(?:beta\.)?((?:kemono|coomer|nekohouse|pawchive)\.(?:cr|s[tu]|pw))$/i;
+    const POST = /^\/([^/]+)\/user\/([^/]+)\/post\/([\w-]+)/;
+    const IMG = /\.(?:jpe?g|png|gif|webp|avif|bmp)(?:[?#]|$)/i;
+    const kemDomain = (KEMONO.exec(location.hostname.replace(/^www\./, "")) || [])[1] || "";
+    const upgrades = {};                                   /* quick address -> [full file addresses] for the gallery that is being opened */
+    let coverFallback = "";
+    const full = u => { try { const x = new URL(u, location.href); x.pathname = x.pathname.replace(/^\/thumbnail(?=\/data\/)/, ""); return x.href; } catch (e) { return ""; } };
+    const isPic = u => !!u && IMG.test(u);
+    const pathKey = u => { try { return new URL(u, location.href).pathname.replace(/^\/thumbnail(?=\/data\/)/, "").replace(/^\/data(?=\/)/, "").toLowerCase(); } catch (e) { return ""; } };
+    function alts(u) {
+      const out = [];
+      const up = upgrades[u];
+      if (Array.isArray(up)) out.push(...up);
+      if (coverFallback && !out.includes(coverFallback) && coverFallback !== u) out.push(coverFallback);
+      return out;
+    }
+    /* ---- Imagus-rule shortcut: kemono / coomer / nekohouse / pawchive ---- */
+    const kemCache = new Map();
+    async function kemonoPost(href) {
+      let u; try { u = new URL(href, location.href); } catch (e) { return null; }
+      const m = u.pathname.match(POST); if (!m) return null;
+      const domain = (KEMONO.exec(u.hostname.replace(/^www\./, "")) || [])[1]; if (!domain) return null;
+      const key = u.origin + m[0];
+      if (kemCache.has(key)) return kemCache.get(key);
+      let res = null;
+      try {
+        const r = await fetch(u.origin + "/api/v1" + m[0], { headers: { Accept: "text/css" }, credentials: "include" });
+        if (r.ok) {
+          const j = await r.json(), p = j.post || j, entries = [], seen = new Set(), items = [];
+          for (const f of [j.file, p.file].concat(j.attachments || [], p.attachments || [], j.previews || [])) if (f && typeof f.path === "string" && f.path) entries.push(f);
+          for (const f of entries) {
+            if (/^\.(?:7z|bin|docx?|pdf|rar|txt|zip|mp[34]|m4v|mov|webm)/i.test(f.extension || "")) continue;
+            let path = f.path.startsWith("/") ? f.path : "/" + f.path;
+            path = path.replace(/^\/data(?=\/)/, "");
+            if (!isPic(path) && !isPic(String(f.name || ""))) continue;
+            if (seen.has(path)) continue;
+            seen.add(path);
+            const server = typeof f.server === "string" && /^https?:\/\//i.test(f.server) ? f.server.replace(/\/+$/, "") : "https://file." + domain;
+            const fullUrl = server + "/data" + path;
+            const alt = "https://n" + (1 + Math.floor(Math.random() * 4)) + "." + domain + "/data" + path;
+            const thumb = /\.gif(?:[?#]|$)/i.test(path) ? "" : "https://img." + domain + "/thumbnail/data" + path;
+            items.push({ url: thumb || fullUrl, up: thumb ? [fullUrl, alt] : [alt], key: path });
+          }
+          res = { items, title: p.title || "" };
+          hibImgTrace("GALLERY_KEMONO_API", { status: r.status, keys: Object.keys(j || {}).slice(0, 8).join(","), pictures: items.length, first: items[0] ? items[0].url.slice(0, 160) : "" });
+        } else hibImgTrace("GALLERY_KEMONO_API", { status: r.status, pictures: 0 });
+      } catch (e) { hibImgTrace("GALLERY_KEMONO_API", { error: String(e).slice(0, 100) }); }
+      if (res && res.items.length) kemCache.set(key, res);
+      return res && res.items.length ? res : null;
+    }
+    /* ---- Reddit: the post's own data lists the ORIGINAL files (i.redd.it); the page shows obscured preview copies for adult posts ---- */
+    const REDDIT = /(^|\.)reddit\.com$/i.test(location.hostname);
+    const redditId = p => { const m = /\/(?:comments|gallery)\/([a-z0-9]+)/i.exec(p || ""); return m ? m[1] : ""; };
+    const redditCache = new Map();
+    const redditVideo = new Set();                                    /* post ids known to be VIDEO posts: left entirely to Imagus / the video player */
+    const VIDEO_HOST = /(^|\.)(v\.redd\.it|youtube\.com|youtu\.be|redgifs\.com|gfycat\.com|streamable\.com|clips\.twitch\.tv|vimeo\.com|tiktok\.com|dailymotion\.com|v\.reddit\.com)$/i;
+    function redditIsVideo(d) {
+      if (!d || d.is_gallery) return false;
+      const m = d.media || d.secure_media || {};
+      if (d.is_video || m.reddit_video || (m.oembed && /video|rich/i.test(m.type || "")) || /^(hosted|rich):video$/i.test(String(d.post_hint || ""))) return true;
+      if (VIDEO_HOST.test(String(d.domain || ""))) return true;
+      if (/\.(?:mp4|webm|mov|gifv|m3u8)(?:[?#]|$)/i.test(String(d.url_overridden_by_dest || d.url || ""))) return true;
+      if (Array.isArray(d.crosspost_parent_list) && d.crosspost_parent_list[0] && !d.preview) return redditIsVideo(d.crosspost_parent_list[0]);
+      if (Array.isArray(d.crosspost_parent_list) && d.crosspost_parent_list[0] && (d.crosspost_parent_list[0].is_video || (d.crosspost_parent_list[0].media || {}).reddit_video)) return true;
+      return false;
+    }
+    /* the page markup says "video" (old reddit: domain / expando button; new reddit: post-type / a player inside the post) */
+    function redditDomVideo(th) {
+      if (!th) return false;
+      const dom = String(th.getAttribute("data-domain") || "").toLowerCase();
+      if (dom && VIDEO_HOST.test(dom)) return true;
+      if (dom === "i.redd.it" || dom === "preview.redd.it" || dom === "reddit.com" || /^self\./.test(dom)) return false;   /* Reddit's own picture host (animated gifs show a <video> in the listing), galleries, text posts: pictures, never "video" */
+      if (/^video/i.test(String(th.getAttribute("post-type") || ""))) return true;
+      if (/\.(?:mp4|webm|mov|gifv|m3u8)(?:[?#]|$)/i.test(String(th.getAttribute("data-url") || th.getAttribute("content-href") || ""))) return true;
+      try { if (th.querySelector('video, shreddit-player, shreddit-player-2, .expando-button.video, .expando-button.video-muted, [data-click-id="media"] video')) return true; } catch (e) {}
+      return false;
+    }
+    function redditItems(d, depth) {
+      const out = [], seen = new Set();
+      const add = (url, key) => { if (url && !seen.has(key || url)) { seen.add(key || url); out.push({ url, up: [], key: (key || url).toLowerCase() }); } };
+      const mm = d.media_metadata || {};
+      const extOf = m => ({ "image/jpg": "jpg", "image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp", "image/avif": "avif" })[String(m || "").toLowerCase()] || "jpg";
+      if (d.is_gallery && d.gallery_data && Array.isArray(d.gallery_data.items)) {
+        for (const it of d.gallery_data.items) {
+          const e = mm[it.media_id];
+          if (!e || e.status === "failed") continue;
+          const sz = e.s || {};
+          if (sz.u) {                                                          /* a picture: the original file behind the preview address (the Imagus "upgrade") */
+            let up = ""; try { const x = new URL(sz.u); up = x.hostname === "preview.redd.it" ? "https://i.redd.it" + x.pathname : x.href; } catch (er) {}
+            add(up || "https://i.redd.it/" + it.media_id + "." + extOf(e.m), it.media_id);
+          } else if (sz.gif) add(sz.gif, it.media_id);                          /* an animated item: its gif (the mp4 is left to the video players) */
+          else add("https://i.redd.it/" + it.media_id + "." + extOf(e.m), it.media_id);
+        }
+      } else {
+        const u = d.url_overridden_by_dest || d.url || "";
+        const src = d.preview && d.preview.images && d.preview.images[0] && d.preview.images[0].source && d.preview.images[0].source.url;
+        let prev = "";
+        if (src) { try { const x = new URL(src); prev = x.hostname === "preview.redd.it" ? "https://i.redd.it" + x.pathname : x.href; } catch (e) {} }
+        if (/^https?:\/\/i\.redd\.it\/[^?#]+\.(?:jpe?g|png|gif|webp)/i.test(u)) add(u);
+        else if (/^https?:\/\/(?:i\.imgur\.com|[^/]*\.?imgur\.com)\/[^?#]+\.(?:jpe?g|png|gif|webp)/i.test(u)) {
+          /* a picture on another host (imgur ...) can be gone; Reddit's own copy stays. Show Reddit's copy at once and let the linked file replace it only when it loads and is larger. */
+          if (prev) { add(prev, "link:" + u); out[out.length - 1].up = [u]; } else add(u);
+        } else if (prev) add(prev);
+      }
+      if (!out.length && !depth && Array.isArray(d.crosspost_parent_list) && d.crosspost_parent_list[0]) return redditItems(d.crosspost_parent_list[0], 1);
+      return out;
+    }
+    async function redditPost(href) {
+      let u; try { u = new URL(href, location.href); } catch (e) { return null; }
+      const id = redditId(u.pathname); if (!id) return null;
+      if (redditCache.has(id)) return redditCache.get(id);
+      let res = null;
+      const kid = x => x && x.data && x.data.children && x.data.children[0] && x.data.children[0].data;
+      for (const path of ["/by_id/t3_" + id + ".json?raw_json=1", "/comments/" + id + ".json?raw_json=1"]) {   /* one post first (as Imagus does), the post's page data as the fallback */
+        try {
+          const r = await fetch(location.origin + path, { credentials: "include" });
+          if (!r.ok) { hibImgTrace("GALLERY_REDDIT", { id, path: path.split("?")[0], status: r.status, pictures: 0 }); continue; }
+          const j = await r.json();
+          const d = kid(j) || (Array.isArray(j) ? kid(j[0]) : null);
+          const items = d ? redditItems(d, 0) : [];
+          hibImgTrace("GALLERY_REDDIT", { id, path: path.split("?")[0], status: r.status, gallery: !!(d && d.is_gallery), pictures: items.length, first: items[0] ? items[0].url : "" });
+          if (d && redditIsVideo(d)) { redditVideo.add(id); hibImgTrace("GALLERY_REDDIT_VIDEO", { id }); res = null; break; }
+          if (items.length) { res = { items }; break; }
+        } catch (e) { hibImgTrace("GALLERY_REDDIT", { id, path: path.split("?")[0], error: String(e).slice(0, 100) }); }
+      }
+      if (res) redditCache.set(id, res);
+      return res;
+    }
+    /* ---- dynamic search of a linked page in a background tab (hib_img_background.js) ---- */
+    const dynCache = new Map();
+    async function dynamicPage(href) {
+      if (dynCache.has(href)) return dynCache.get(href);
+      let urls = [];
+      try {
+        const r = await browser.runtime.sendMessage({ type: "hib-img-dynamic-gallery", url: href });
+        if (r && r.ok && Array.isArray(r.urls)) urls = r.urls.filter(isPic);
+        hibImgTrace("GALLERY_DYNAMIC", { page: href.slice(0, 200), ok: !!(r && r.ok), pictures: urls.length, error: r && r.error });
+      } catch (e) { hibImgTrace("GALLERY_DYNAMIC", { page: href.slice(0, 200), error: String(e).slice(0, 100) }); }
+      if (urls.length) dynCache.set(href, urls);
+      return urls;
+    }
+    function openList(urls, start, key) {
+      hibImgTrace("GALLERY_OPEN_LIST", { key: String(key).slice(0, 200), pictures: urls.length, first: String(urls[start] || "").slice(0, 200) });
+      hibV285OpenGallery({ hibAnyHost: true, hibStart: start, hibAlts: alts, hibUpgrade: Object.assign({}, upgrades), href: key, dataset: { hibGallery: JSON.stringify(urls) } });
+      if (document.getElementById("hib-v285-native-gallery")) hibImgSuppressImagus(4000);   /* Imagus's popup stays hidden while the HIB gallery is open */
+    }
+    function toast(text) {
+      const note = document.createElement("div");
+      note.textContent = text;
+      note.style.cssText = "position:fixed;left:50%;top:14px;transform:translateX(-50%);z-index:2147483647;padding:7px 14px;border-radius:7px;background:#252525;color:#fff;font:14px Arial,sans-serif;box-shadow:0 4px 18px rgba(0,0,0,.6)";
+      document.body.appendChild(note); setTimeout(() => note.remove(), 2800);
+    }
+    const sameOrigin = h => { try { const u = new URL(h, location.href); return u.origin === location.origin || (REDDIT && /(^|\.)reddit\.com$/i.test(u.hostname)); } catch (e) { return false; } };   /* reddit: www / old / new are one site */
+    const samePage = h => { try { const a = new URL(h, location.href); return a.origin === location.origin && a.pathname.replace(/\/+$/, "") === location.pathname.replace(/\/+$/, ""); } catch (e) { return false; } };
+    /* what the pointer is on */
+    const REDDIT_POST = '.thing[data-fullname^="t3_"], [data-fullname^="t3_"], shreddit-post, [id^="t3_"]';
+    const REDDIT_PIC = 'img, picture, faceplate-img, gallery-carousel, a.thumbnail, .thumbnail, .expando-button, [slot="post-media-container"], [slot="thumbnail"], shreddit-aspect-ratio, .media-preview-content';
+    function targetOf(el, path) {
+      if (!(el instanceof Element)) return null;
+      /* Reddit (old, new, www): a picture / thumbnail inside a POST belongs to that post whatever it links to (old Reddit links the thumbnail straight to the file on
+       * another host, e.g. a deleted imgur picture). The post's own data gives the originals. */
+      /* the event path is used (not only the element under the pointer): new Reddit's gallery carousel keeps its pictures in a shadow tree, where the pointer's target is the carousel itself */
+      const chain = path && path.length ? Array.from(path).filter(n => n instanceof Element) : [el];
+      if (REDDIT && chain.some(n => { try { return n.matches(REDDIT_PIC); } catch (e) { return false; } })) {
+        const th = chain.find(n => { try { return n.matches(REDDIT_POST); } catch (e) { return false; } }) || el.closest(REDDIT_POST);
+        const id = th ? String(th.getAttribute("data-fullname") || th.getAttribute("id") || "").replace(/^t3_/, "").replace(/[^a-z0-9].*$/i, "") : "";
+        if (id && !redditVideo.has(id) && !redditDomVideo(th)) return { kind: "reddit", node: th, id, href: location.origin + "/comments/" + id };   /* video posts: left to Imagus / the video player */
+        if (id) return null;
+      }
+      try { if (findTarget(el)) return null; } catch (e) {}                         /* wrapper links belong to the older handlers */
+      const img = el.closest("img"), a = el.closest("a[href]");
+      const hasImg = !!(img || (a && a.querySelector("img")));
+      if (!hasImg) return null;
+      const pic = img || a.querySelector("img");
+      const r = pic.getBoundingClientRect();
+      if (r.width < 60 || r.height < 40) return null;
+      if (a) {
+        const href = a.href;
+        if (!/^https?:/i.test(href)) return null;
+        if (isPic(href)) return { kind: "page", node: pic, href };                  /* thumbnail -> picture file: the page's pictures */
+        if (sameOrigin(href) && !samePage(href) && !/^#/.test(a.getAttribute("href") || "")) return { kind: "card", node: a, pic, href };   /* card -> another page */
+        if (!sameOrigin(href)) return null;                                          /* leaving the site: not ours */
+      }
+      return { kind: "page", node: pic, href: pic.currentSrc || pic.src || "" };
+    }
+    const mine = ev => {
+      if (ev.shiftKey || (ev.type !== "contextmenu" && ev.button !== 2)) return null;
+      const open = document.getElementById("hib-v285-native-gallery");
+      if (open && open.contains(ev.target)) return null;                       /* inside the gallery: normal behaviour */
+      return targetOf(ev.target, typeof ev.composedPath === "function" ? ev.composedPath() : null);
+    };
+    if (REDDIT) {                                                     /* learn whether a post is a video before the right-click */
+      let hoverId = "";
+      window.addEventListener("mouseover", ev => {
+        try {
+          const th = ev.target instanceof Element && ev.target.closest('.thing[data-fullname^="t3_"], [data-fullname^="t3_"], shreddit-post, [id^="t3_"]');
+          if (!th) return;
+          const id = String(th.getAttribute("data-fullname") || th.getAttribute("id") || "").replace(/^t3_/, "").replace(/[^a-z0-9].*$/i, "");
+          if (!id || id === hoverId || redditCache.has(id) || redditVideo.has(id) || redditDomVideo(th)) return;
+          hoverId = id; setTimeout(() => { if (hoverId === id) redditPost(location.origin + "/comments/" + id); }, 250);
+        } catch (e) {}
+      }, true);
+    }
+    hibImgTrace("GALLERY_READY", { path: location.pathname.slice(0, 120), kemono: kemDomain || false });
+    /* window capture = before any Imagus listener lower in the event path (same as the DLsite right-click) */
+    for (const type of ["mousedown", "mouseup", "pointerdown", "pointerup", "auxclick"]) {
+      window.addEventListener(type, ev => { if (mine(ev)) { ev.stopPropagation(); hibImgSuppressImagus(6000); } }, true);
+    }
+    window.addEventListener("contextmenu", async ev => {
+      const t = mine(ev);
+      if (!t) {
+        if (REDDIT && !ev.shiftKey) {                                         /* why a right-click on a Reddit post was left alone (diagnostics only) */
+          try {
+            const path = typeof ev.composedPath === "function" ? ev.composedPath().filter(n => n instanceof Element) : [];
+            const th = path.find(n => n.matches && n.matches(REDDIT_POST));
+            if (th) hibImgTrace("GALLERY_IGNORED", { id: String(th.getAttribute("data-fullname") || th.id || "").slice(0, 20), domain: th.getAttribute("data-domain") || th.getAttribute("domain") || "", postType: th.getAttribute("post-type") || "", video: redditDomVideo(th), path: path.slice(0, 7).map(n => n.tagName.toLowerCase()).join(">") });
+          } catch (e) {}
+        }
+        return;
+      }
+      ev.preventDefault(); ev.stopPropagation();
+      hibImgSuppressImagus(6000);
+      hibImgTrace("GALLERY_RIGHT_CLICK", { kind: t.kind, href: String(t.href).slice(0, 200) });
+      for (const k of Object.keys(upgrades)) delete upgrades[k];
+      coverFallback = "";
+      let urls = [], start = 0, key = t.href;
+      const takeItems = items => { urls = items.map(i => i.url); for (const i of items) upgrades[i.url] = i.up; };
+      document.documentElement.style.cursor = "progress";
+      try {
+        if (t.kind === "reddit") {
+          const k = await redditPost(t.href);
+          if (k) takeItems(k.items);
+        } else if (t.kind === "card") {
+          coverFallback = t.pic ? (t.pic.currentSrc || t.pic.src || "") : "";
+          const k = KEMONO.test(new URL(t.href).hostname.replace(/^www\./, "")) ? await kemonoPost(t.href) : (REDDIT && redditId(new URL(t.href).pathname)) ? await redditPost(t.href) : null;
+          if (k) takeItems(k.items); else if (!(REDDIT && redditVideo.has(redditId(new URL(t.href).pathname)))) urls = await dynamicPage(t.href);
+          if (!urls.length && isPic(full(coverFallback))) urls = [full(coverFallback)];
+        } else {
+          const here = kemDomain && POST.test(location.pathname) ? await kemonoPost(location.href) : (REDDIT && /\/comments\/[a-z0-9]+/i.test(location.pathname)) ? await redditPost(location.href) : null;
+          const want = pathKey(t.href);
+          if (here) {
+            takeItems(here.items);
+            const at = here.items.findIndex(i => want && want.includes(String(i.key).toLowerCase())); start = at < 0 ? 0 : at;
+          } else if (typeof window.__hibImgCollect === "function" || typeof __hibImgCollect === "function") {
+            const items = (window.__hibImgCollect || __hibImgCollect)(true);
+            urls = items.map(i => i.url);
+            let at = items.findIndex(i => i.el === t.node || (i.el && i.el.contains && i.el.contains(t.node)) || (t.node.contains && t.node.contains(i.el)));
+            if (at < 0 && want) at = urls.findIndex(u => pathKey(u) === want);
+            start = at < 0 ? 0 : at;
+            hibImgTrace("GALLERY_PAGE_COLLECT", { pictures: urls.length, start });
+          }
+        }
+      } finally { document.documentElement.style.cursor = ""; }
+      const videoPost = REDDIT && [t.id, (() => { try { return redditId(new URL(t.href, location.href).pathname); } catch (e) { return ""; } })(), redditId(location.pathname)].some(i => i && redditVideo.has(i));
+      if (urls.length && !videoPost) openList(urls, start, key);
+      else if (videoPost) hibImgTrace("GALLERY_REDDIT_VIDEO_SKIPPED", { href: String(t.href).slice(0, 200) });   /* a video: nothing of ours opens (Imagus / the video player handle it) */
+      else { hibImgTrace("GALLERY_NO_PICTURES", { href: String(t.href).slice(0, 200) }); toast("HIB: no pictures found"); }
+    }, true);
+  })();
 
   /*
    * HIB-V287-DLSITE-IMAGUS-FAILURE-GATE

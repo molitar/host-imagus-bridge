@@ -1,5 +1,35 @@
 # Changelog
 
+## 3.1.0 — a better gallery and video player (upgrades 3.0.3; same add-on ID, same name)
+
+This version also contains 3.0.3 (which was published on GitHub only) and every change up to the 3.0.7 test builds. It installs over 3.0.x; your settings are kept. **No new permissions.**
+
+### New: the media gallery
+* **HIB's own gallery opens with a right-click** on a site marked as an image site, in place of the Imagus Reborn gallery. It has **Previous and Next arrows**, a picture counter, Escape or a close button, and the **mouse wheel resizes it** the way Imagus Reborn does. Imagus keeps its normal hover behaviour; Shift + right-click gives the browser's own menu.
+* **Dynamic search.** The linked page is opened in a background tab, rendered by the browser, and every real picture on it is listed once, in page order, so pages built with scripts work too. The tab is always closed.
+* **One picture per number.** A page that lists the same sample picture under several addresses (resize paths, .jpg and .webp copies) now shows it once.
+* **Quick picture, full file as an upgrade.** A thumbnail shows at once and the full file replaces it when it loads and is larger.
+* A deleted picture's placeholder (imgur's "deleted" picture) is no longer shown as a result, and a site stylesheet cannot hide the gallery picture.
+
+### New: the video player
+* **Resume survives a reload.** The playing position is kept for the episode while the tab lives, including a reload or a move inside the same tab.
+* **A shorter seek lock.** The slider and the Left / Right keys wait for about 20 seconds of the video to be cached ahead, not for the whole copy.
+* **Faster start.** The player window appears at once for a verified source, and a site HIB already knows goes straight to its player type.
+* **Smarter subtitles.** Plain-text subtitles are joined and wrapped evenly (the box uses up to 92% of the player width), and a track that mixes two languages shows only the one you want.
+* **A temporary tab cache** keeps video pieces for the tab you are watching so backward seeks and resumes are quick. It is bounded, never holds pages, passwords or cookies, and is emptied when you navigate, reload or close the tab, and at browser start.
+* **Direct-file reconnect and resume prefetch,** and the quality you choose for a site is remembered for that site.
+* While the player is open, hovering cards behind it starts nothing, so scans do not pile up. Sponsor and advert clips are never taken as the episode.
+
+### New: Reddit
+* **Reddit-hosted videos and RedGIFs links** open in the HIB player with a right-click, and GIF posts and gallery posts work too. For a RedGIFs link HIB asks RedGIFs' public API for the video file; nothing else is read or stored.
+
+### Fixed (from 3.0.3)
+* **Links Imagus does not recognise could never reach HIB's resolver.** After Imagus had its chance and showed nothing, such links that look like image wrappers can now use HIB's fallback.
+* Text-only links with opaque addresses are eligible, an address that yielded no verified picture is not tried again for 30 minutes, an advert clip no longer beats the real picture, and the spinner stops when the picture is ready.
+
+### Unchanged
+Everything else is as in 3.0.3. See the [Tutorial for pictures, the gallery and the player](https://github.com/molitar/host-imagus-bridge/wiki/Tutorial-Pictures-Gallery-and-Player).
+
 ## 3.0.3 — generic image-link fallback (upgrades 3.0.2; same add-on ID, same name)
 
 ### Fixed
