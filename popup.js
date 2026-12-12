@@ -102,6 +102,127 @@
    * A tab reload discards session-local hover results and visible badges.
    * This UI is intentionally temporary until the toolbar redesign.
    */
+
+  /* HIB 3.1.207: reset only HIB test results for the active host.
+   * Never touch website cookies, localStorage, registration,
+   * player profiles, site rules, or other hosts' records.
+   */
+  const rc207Reset=document.getElementById("hibRc207ClearTestData");
+  rc207Reset.addEventListener("click",async()=>{
+    const host=String(currentSite||"").toLowerCase()
+      .replace(/^www\./,"");
+    if(!host||!activeTab?.url||
+       !/^https?:/i.test(activeTab.url)){
+      stateNode.textContent="Open a website tab before clearing HIB test data.";
+      return;
+    }
+    let activeHost="";
+    try{
+      activeHost=new URL(activeTab.url).hostname.toLowerCase()
+        .replace(/^www\./,"");
+    }catch(_){}
+    if(activeHost!==host){
+      stateNode.textContent="Active tab changed; reopen HIB to retry.";
+      return;
+    }
+    const matchesHost=(value)=>{
+      try{
+        const text=String(value||"").replace(/^url:/,"");
+        return new URL(text).hostname.toLowerCase()
+          .replace(/^www\./,"")===host;
+      }catch(_){return false;}
+    };
+    if(!confirm(
+      "Clear HIB test results for "+host+"?\n\n"+
+      "Removes saved video-verification and landing-page results "+
+      "for this host, then reloads its open tabs.\n\n"+
+      "Keeps website cookies/login, site registration, learned "+
+      "rules, player profiles, and all other sites."
+    ))return;
+
+    rc207Reset.disabled=true;
+    try{
+      const keys=[
+        "hibRc122LandingPages",
+        "hibRc291VerifiedEpisodeMedia"
+      ];
+      const stored=await browser.storage.local.get(keys);
+      const landing={...(stored.hibRc122LandingPages||{})};
+      const media={...(stored.hibRc291VerifiedEpisodeMedia||{})};
+      let removedLanding=0,removedMedia=0;
+
+      for(const [key,value] of Object.entries(landing)){
+        if(matchesHost(key)||
+           String(value?.host||"").toLowerCase()
+             .replace(/^www\./,"")===host||
+           matchesHost(value?.url)||
+           matchesHost(value?.destination)){
+          delete landing[key];
+          removedLanding++;
+        }
+      }
+
+      for(const [key,value] of Object.entries(media)){
+        if(matchesHost(key)||
+           matchesHost(value?.destination)||
+           matchesHost(value?.origin)||
+           matchesHost(value?.cacheKey)){
+          delete media[key];
+          removedMedia++;
+        }
+      }
+
+      await browser.storage.local.set({
+        hibRc122LandingPages:landing,
+        hibRc291VerifiedEpisodeMedia:media
+      });
+
+      const check=await browser.storage.local.get(keys);
+      for(const [key,value] of Object.entries(
+        check.hibRc122LandingPages||{}
+      )){
+        if(matchesHost(key)||
+           String(value?.host||"").toLowerCase()
+             .replace(/^www\./,"")===host||
+           matchesHost(value?.url)||
+           matchesHost(value?.destination))
+          throw Error("Landing result remains: "+key);
+      }
+      for(const [key,value] of Object.entries(
+        check.hibRc291VerifiedEpisodeMedia||{}
+      )){
+        if(matchesHost(key)||
+           matchesHost(value?.destination)||
+           matchesHost(value?.origin)||
+           matchesHost(value?.cacheKey))
+          throw Error("Verified media remains: "+key);
+      }
+
+      const tabs=await browser.tabs.query({});
+      const matching=tabs.filter(
+        t=>t.id!=null&&matchesHost(t.url)
+      );
+      let reloaded=0,failed=0;
+      for(const tab of matching){
+        try{
+          await browser.tabs.reload(tab.id);
+          reloaded++;
+        }catch(_){failed++;}
+      }
+      stateNode.textContent=
+        "HIB test data cleared for "+host+
+        ": "+removedLanding+" landing, "+removedMedia+
+        " verified; "+reloaded+" tab(s) reloaded"+
+        (failed?", "+failed+" reload(s) failed":"")+
+        ". Website cookies and settings untouched.";
+    }catch(error){
+      stateNode.textContent=
+        "Clear Site Test Data failed: "+String(error);
+    }finally{
+      rc207Reset.disabled=false;
+    }
+  });
+
   const rc136Reset = document.getElementById("hibRc136ResetSite");
   rc136Reset.addEventListener("click", async () => {
     const site = currentSite;
@@ -855,7 +976,51 @@
 /* RC346: clear the HIB video cache */
 document.getElementById('hibTestClearCache')?.addEventListener('click',async e=>{
  const b=e.currentTarget;
- try{const r=await browser.runtime.sendMessage({type:'hib-rc346-clear-cache'});b.textContent='Video cache cleared ('+((r&&r.tabs)||0)+' tabs)';}
+ try{const r=await browser.runtime.sendMessage({type:'hib-rc346-clear-cache'});const mb=Math.round(((r&&r.diskBytesCleared)||0)/1048576);b.textContent='Video cache cleared ('+((r&&r.tabs)||0)+' tabs, '+mb+' MB disk)';}
  catch(_){b.textContent='Clear failed';}
  setTimeout(()=>{b.textContent='Clear HIB video cache';},2500);
 });
+
+/* HIB 3.1.34: Gallery image enhancement preference */
+(() => {
+  const KEY = "hibGalleryImageEnhancement";
+  const allowed = new Set(["off", "low", "medium", "high"]);
+
+  const initialize = async () => {
+    const select =
+      document.getElementById("hibGalleryImageEnhancement");
+    if (!select) {
+      console.warn("[HIB] Enhancement selector missing");
+      return;
+    }
+
+    try {
+      const stored = await browser.storage.local.get(KEY);
+      select.value = allowed.has(stored[KEY])
+        ? stored[KEY]
+        : "medium";
+    } catch (error) {
+      select.value = "medium";
+      console.warn("[HIB] Enhancement preference read:", String(error));
+    }
+
+    select.addEventListener("change", async () => {
+      const value = select.value;
+      if (!allowed.has(value)) return;
+
+      try {
+        await browser.storage.local.set({ [KEY]: value });
+      } catch (error) {
+        console.warn("[HIB] Enhancement preference save:", String(error));
+      }
+    });
+  };
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initialize, {
+      once: true
+    });
+  } else {
+    void initialize();
+  }
+})();

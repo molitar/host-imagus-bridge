@@ -1,0 +1,1 @@
+E-AC-3 / AC-3 decoder: npm package @audio/decode-eac3 1.0.0 (https://github.com/audiojs/decode, directory packages/decode-eac3), which is FFmpeg libavcodec (LGPL-2.1-or-later) compiled to WebAssembly. See LICENSE.ffmpeg and LICENSE.audiojs in this folder. FFmpeg source: https://ffmpeg.org/

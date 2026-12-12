@@ -7,9 +7,35 @@
  * NO scanner, player, DOM modification or site registration side-effects.
  */
 /* DEVELOPER DIAGNOSTICS START — one switch; set false for production. */
-const HIB_DEVELOPER_DIAGNOSTICS = false;   // RELEASE: no automatic diagnostic windows (developer builds: true)   // RC422: ON for TEST builds (it was false: the automatic diagnostic window never opened). Set false for production.
+const HIB_DEVELOPER_DIAGNOSTICS = true;   // RELEASE: no automatic diagnostic windows (developer builds: true)   // RC422: ON for TEST builds (it was false: the automatic diagnostic window never opened). Set false for production.
 /* DEVELOPER DIAGNOSTICS END */
 const normalize = x=>String(x||'').trim().toLowerCase().replace(/^www\./,'').replace(/\.$/,'');
+/* HIB394_AD_FRAME_CLASSIFIER: an allFrames:true content-script group (hib_rc360_mse_observer.js, hib_rc398_quality.js,
+ * hib_rc411_capture_ui.js) is injected into EVERY frame of a tab whose TOP page is enabled - Firefox's allFrames option
+ * injects into every frame of a matching tab regardless of that frame's own origin, it does not restrict by the frame's own
+ * URL. That is indistinguishable, from inside those scripts, between "the site's own cross-origin video embed" (the thing
+ * they exist to help with) and a third-party ad network's iframe sitting elsewhere on the same page - both are equally
+ * foreign to the top page. Rather than guess from DOM heuristics (size, z-index, a "Play" button look-alike - too easy for
+ * an ad to imitate, or for a legitimate small embed to be mistaken for), this reuses Firefox's OWN built-in tracking-
+ * protection classifier (the same generic, site-agnostic list-based system real ad/tracker blocking already relies on,
+ * exposed on webRequest details as urlClassification): a sub-frame request classified under any ad/tracking category is
+ * recorded per tab+frame, and hib-rc462-site-active below refuses it regardless of how enabled the top page is. A
+ * legitimate video host (not a known tracker/ad network) is never flagged and is completely unaffected. */
+const hibAdFrames = new Map();   // "tabId:frameId" -> true (classified ad/tracker frame)
+const HIB_AD_CLASSIFICATIONS = new Set(['tracking_ad','any_basic_tracking','fingerprinting','fingerprinting_content','cryptomining','cryptomining_content','tracking','tracking_content']);
+try{
+ browser.webRequest.onBeforeRequest.addListener(details=>{
+  try{
+   if(details.frameId===0||!Number.isInteger(details.tabId)||details.tabId<0)return;
+   const cls=details.urlClassification;
+   const flagged=[...(cls?.thirdParty||[]),...(cls?.firstParty||[])].some(c=>HIB_AD_CLASSIFICATIONS.has(c));
+   if(flagged)hibAdFrames.set(details.tabId+':'+details.frameId,true);
+  }catch(_){}
+ },{urls:['<all_urls>'],types:['sub_frame']});
+ browser.tabs.onRemoved.addListener(tabId=>{for(const k of [...hibAdFrames.keys()])if(k.startsWith(tabId+':'))hibAdFrames.delete(k);});
+ // a fresh top-level navigation starts this tab's frame tree over; stale ad-frame entries from the previous page must not linger
+ browser.webNavigation.onCommitted.addListener(d=>{if(d.frameId!==0)return;for(const k of [...hibAdFrames.keys()])if(k.startsWith(d.tabId+':'))hibAdFrames.delete(k);});
+}catch(e){console.warn('[HIB ad-frame classifier] not available',String(e));}
   /* ===== START 3A — SITE ACTIVATION STATE ===== */
 async function state(hostname){
  const host=normalize(hostname);
@@ -34,7 +60,7 @@ async function autoDiagnosticsEnabled(){
  if(!HIB_DEVELOPER_DIAGNOSTICS)return false;
  /* RC459: the popup's "Diagnostics mode" box (hibDiagMode) governs the automatic diagnostic window too: unchecked = no window. */
  const st=await browser.storage.local.get([HIB_AUTO_DIAGNOSTICS_KEY,'hibDiagMode']);
- return st[HIB_AUTO_DIAGNOSTICS_KEY]!==false&&st.hibDiagMode===true;   /* RC510: Diagnostics mode is OFF unless it was switched on */
+ return st[HIB_AUTO_DIAGNOSTICS_KEY]===true&&st.hibDiagMode===true;   /* RC510: Diagnostics mode is OFF unless it was switched on */
 }
 /* RC510: Diagnostics mode is OFF by default (no automatic diagnostic window, no 4 px cyan card outline). Earlier test builds defaulted it ON and saved that, and the page that
  * switches it has been hidden, so a ONE-TIME reset switches it off for profiles that already saved "on". Developers switch it on again from the (hidden) Diagnostics page. */
@@ -99,8 +125,19 @@ browser.runtime.onMessage.addListener((msg,sender)=>{
   return (async()=>{
  if(msg?.type==='hib-dev-diagnostics-enabled') return {enabled:HIB_DEVELOPER_DIAGNOSTICS,auto:await autoDiagnosticsEnabled()};
  if(msg?.type==='hib-rc153-read-activation')return state(msg.host);
- /* RC462: is the TAB's site (the top page, also asked from frames inside it) in the user's list with video mode on? Every always-on feature asks this first. */
- if(msg?.type==='hib-rc462-site-active'){try{const h=new URL(sender?.tab?.url||'').hostname;return {active:!!(await state(h)).effectiveVideoEnabled,host:h};}catch(_){return {active:false};}}
+ /* RC462: is the TAB's site (the top page, also asked from frames inside it) in the user's list with video mode on? Every always-on feature asks this first.
+  * HIB394_AD_FRAME_CLASSIFIER: a frame other than the top one (sender.frameId!==0) gets no for free just because the top page is enabled - if
+  * Firefox's own tracking-protection classifier flagged THIS frame's own request as an ad/tracker (see hibAdFrames above), it is refused here
+  * regardless, before ever reaching the question the top page's enablement answers. A real cross-origin video embed is never flagged this way
+  * and is unaffected. */
+ if(msg?.type==='hib-rc462-site-active'){
+  try{
+   if(sender?.frameId&&Number.isInteger(sender?.tab?.id)&&hibAdFrames.has(sender.tab.id+':'+sender.frameId)){
+    return {active:false,host:normalize(sender?.url?new URL(sender.url).hostname:''),reason:'ad-frame'};
+   }
+   const h=new URL(sender?.tab?.url||'').hostname;return {active:!!(await state(h)).effectiveVideoEnabled,host:h};
+  }catch(_){return {active:false};}
+ }
  /* ========================================================================
   * RC240 GLOBAL POSTER DISCOVERY — SAFETY BOUNDARY; DO NOT REMOVE.
   * Read-only HTML fetch is requested ONLY by an active HIB site's content

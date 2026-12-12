@@ -16,8 +16,12 @@
 })();
 (()=>{
  const stage=()=>window.__HIB_CARD_STAGE_1__;
- let hibCyan=false;try{browser.storage.local.get('hibDiagMode').then(v=>{hibCyan=!!(v&&v.hibDiagMode===true);}).catch(()=>{});browser.storage.onChanged.addListener((c,a)=>{if(a==='local'&&c.hibDiagMode)hibCyan=c.hibDiagMode.newValue===true;});}catch(_){}
-let host=null,photo=null,serial=0,baseW=640,baseH=360,scale=1,panX=0,panY=0,moved=false,drag=null;
+ let hibCyan=false;try{browser.storage.local.get('hibDiagMode').then(v=>{hibCyan=!!(v&&v.hibDiagMode===true);updateDiagButton();}).catch(()=>{});browser.storage.onChanged.addListener((c,a)=>{if(a==='local'&&c.hibDiagMode){hibCyan=c.hibDiagMode.newValue===true;updateDiagButton();}});}catch(_){}
+ let host=null,photo=null,serial=0,baseW=640,baseH=360,scale=1,panX=0,panY=0,moved=false,drag=null;
+  // Native viewer toolbar; existing quality pipeline is untouched.
+  let hib210Bar=null,hib210Expand=null,hib210Expanded=false;
+  let hib210Previous=null;
+  let hib211FullscreenListener=null;
  const imagePath=/\/contents\/videos_screenshots\/(\d+)\/(\d+)\/(?:\d+x\d+\/\d+\.jpe?g|preview_720p\.mp4\.jpe?g)(?:[?#]|$)/i;
  console.info('[HIB VIEWER] RC247 guarded poster candidates loaded on',location.host);
  // RC222: extension-local trace; no requests or modifications caused by logging.
@@ -80,96 +84,60 @@ let host=null,photo=null,serial=0,baseW=640,baseH=360,scale=1,panX=0,panY=0,move
   return null;
  }
 
- // Viewer geometry: the image box is always positioned from the viewport centre plus pan.
-   /* ===== START 4A — IMAGE VIEWER LAYOUT / INTERACTION ===== */
-function size(){
-  if(!photo)return;
-  const w=baseW*scale,h=baseH*scale;
-  const vw=document.documentElement.clientWidth||innerWidth,vh=innerHeight;
-  const put=(k,v)=>photo.style.setProperty(k,v,'important');
-  put('width',w+'px');put('height',h+'px');
-  put('left',(vw/2+panX-w/2)+'px');put('top',(vh/2+panY-h/2)+'px');
+
+ /* HIB 3.1.326: a reusable diagnostics capture for the image viewer, same approach as the video
+  * player's "Capture Diagnostics" (hib101_player.js persistTrace) - the raw data (qualityTraces)
+  * already records real numeric resolutions; the only thing missing was a one-click, readable
+  * export of it instead of trying to copy/paste a collapsed console object by hand. Only ever
+  * shown when diagnostics mode is on, and only while the viewer is open. */
+ function hibImgToast(text){
+  try{
+   document.getElementById('hib-img-diag-toast')?.remove();
+   const t=document.createElement('div');t.id='hib-img-diag-toast';t.textContent='HIB: '+text;
+   t.style.cssText='all:initial!important;position:fixed!important;left:14px!important;bottom:14px!important;z-index:2147483647!important;max-width:420px!important;background:#202026!important;color:#fff!important;font:13px system-ui,sans-serif!important;padding:8px 12px!important;border-radius:6px!important;box-shadow:0 2px 8px #0008!important;';
+   (document.body||document.documentElement).append(t);setTimeout(()=>t.remove(),7000);
+  }catch(_){}
  }
- /* RC465: the size settings were never read here, so every image opened at the same size (and never larger than its own pixels).
-  * Popup 'Gallery' size (hibV210GalleryDisplaySize): auto / a fixed box / custom box. Settings page (hibGalleryDisplaySize): legacy+fit = fill the browser window, original = the picture's own size.
-  * AUTOMATIC = the largest size that fits the browser window (small pictures are enlarged to fill it, large ones are reduced). */
- let sizePref={preset:'auto',width:960,height:540},sizeMode='legacy';
- const loadSizePrefs=()=>browser.storage.local.get(['hibV210GalleryDisplaySize','hibGalleryDisplaySize']).then(v=>{const g=v.hibV210GalleryDisplaySize;if(g&&typeof g==='object')sizePref=g;sizeMode=['legacy','fit','original'].includes(v.hibGalleryDisplaySize)?v.hibGalleryDisplaySize:'legacy';}).catch(()=>{});
- loadSizePrefs();try{browser.storage.onChanged.addListener((ch,area)=>{if(area==='local'&&(ch.hibV210GalleryDisplaySize||ch.hibGalleryDisplaySize))loadSizePrefs();});}catch(_){}
- function fit(){
-  if(!photo)return;
-  baseW=photo.naturalWidth||baseW;baseH=photo.naturalHeight||baseH;
-  const vw=document.documentElement.clientWidth||innerWidth;
-  const boxW=vw*.87,boxH=innerHeight*.86,fillWindow=Math.min(boxW/baseW,boxH/baseH);
-  let target=null;const m=/^(\d{3,4})x(\d{3,4})$/.exec(String(sizePref.preset||''));
-  if(m)target=[Number(m[1]),Number(m[2])];else if(sizePref.preset==='custom'&&Number(sizePref.width)>=160&&Number(sizePref.height)>=90)target=[Number(sizePref.width),Number(sizePref.height)];
-  if(target)scale=Math.min(target[0]/baseW,target[1]/baseH,fillWindow);          // a chosen size, never beyond the browser window
-  else if(sizeMode==='original')scale=Math.min(1,(vw*.97)/baseW,(innerHeight*.96)/baseH);                    // the picture's own pixels (reduced only when it would not fit)
-  else scale=Math.min(fillWindow,(baseW<100||baseH<100)?1:4);                    // automatic: as large as the browser window allows (a tiny placeholder is not enlarged, and never more than 4x its own size)
-  panX=0;panY=0;moved=false;size();
+ async function captureImageDiagnostics(){
+  try{
+   const report={schema:'hib-image-trace-v1',capturedAt:new Date().toISOString(),page:location.href,history:qualityTraces.slice(-120)};
+   const text=JSON.stringify(report,null,1);
+   let copied=false;
+   try{await navigator.clipboard.writeText(text);copied=true;}
+   catch(_){try{const ta=document.createElement('textarea');ta.value=text;ta.style.cssText='position:fixed;left:-9999px;top:0';document.body.appendChild(ta);ta.focus();ta.select();copied=!!document.execCommand('copy');ta.remove();}catch(_2){}}
+   hibImgToast(copied?('image diagnostics copied to clipboard ('+Math.round(text.length/1024)+' KB)'):'could not copy diagnostics');
+  }catch(e){hibImgToast('diagnostics capture failed: '+String(e));}
  }
+ let diagButton=null;
+ function updateDiagButton(){
+  /* Diagnostic UI now belongs to the shared renderer.
+     Existing image trace recording remains unchanged. */
+  diagButton?.remove();
+  diagButton=null;
+ }
+ // Single HIB image renderer: card detection and verified upgrades unchanged.
+ let hib219Handle=null;
  function close(){
-  ++serial;drag=null;
-  host?.remove();host=null;photo=null;
+  ++serial;
+  if(hib219Handle?.isCurrent())hib219Handle.close();
+  hib219Handle=null;host=null;photo=null;drag=null;
+  updateDiagButton();
  }
  function show(media){
-  close();const token=serial;moved=false;
-  host=document.createElement('div');host.dataset.hibRc215Viewer='1';
-  for(const [k,v] of Object.entries({all:'initial',position:'fixed',inset:'0',width:'100vw',height:'100vh','z-index':'2147483646',background:'transparent',overflow:'hidden','pointer-events':'none'}))host.style.setProperty(k,v,'important');
-  const root=host.attachShadow({mode:'open'});
-  photo=document.createElement('img');photo.alt='Verifying best available image…';photo.draggable=false;
-  Object.assign(photo.style,{position:'absolute',display:'block',maxWidth:'none',maxHeight:'none',objectFit:'contain',boxSizing:'border-box',border:hibCyan?'2px solid #00c8ee':'1px solid #ffffff30',background:'#111',boxShadow:'0 8px 32px #000a',cursor:'grab',userSelect:'none',pointerEvents:'auto',touchAction:'none'});
-  baseW=Math.max(1,media.natural[0]||640);baseH=Math.max(1,media.natural[1]||360);
-  photo.addEventListener('load',()=>{if(token===serial&&!moved&&!drag)fit();});
-  // RC238 QUALITY GUARD: do not paint the unverified gallery thumbnail first.
-  // Opening the viewer still creates its normal pan/zoom/resizing controls, but
-  // the image source is assigned ONLY after the decoded candidate checks finish.
-  // This section is deliberately independent of CPCR / card detection/counting.
-  root.append(photo);document.documentElement.append(host);
-  fit();wire();
-  return token;
- }
- function wire(){
-  const EDGE=14;
-  const zone=e=>{const r=photo.getBoundingClientRect();
-   return {dx:e.clientX-r.left<EDGE?-1:r.right-e.clientX<EDGE?1:0,dy:e.clientY-r.top<EDGE?-1:r.bottom-e.clientY<EDGE?1:0};};
-  const cursors={'-1,-1':'nwse-resize','1,1':'nwse-resize','1,-1':'nesw-resize','-1,1':'nesw-resize','-1,0':'ew-resize','1,0':'ew-resize','0,-1':'ns-resize','0,1':'ns-resize'};
-  photo.addEventListener('pointerdown',e=>{
-   if(e.button!==0)return;e.preventDefault();e.stopPropagation();
-   const z=zone(e);
-   if(z.dx||z.dy){const w=baseW*scale,h=baseH*scale,vw=document.documentElement.clientWidth||innerWidth;
-    const cx=vw/2+panX,cy=innerHeight/2+panY;
-    drag={id:e.pointerId,resize:true,dx:z.dx,dy:z.dy,ax:cx-z.dx*w/2,ay:cy-z.dy*h/2};photo.style.cursor=cursors[z.dx+','+z.dy];}
-   else{drag={id:e.pointerId,x:e.clientX,y:e.clientY,px:panX,py:panY};photo.style.cursor='grabbing';}
-   photo.setPointerCapture(e.pointerId);
+  close();
+  const renderer=window.__HIB_SHARED_IMAGE_VIEWER__;
+  if(!renderer){
+   console.warn('[HIB viewer] Shared renderer unavailable');
+   return serial;
+  }
+  hib219Handle=renderer.open({
+   mode:'card',urls:[media.src],defer:true
   });
-  photo.addEventListener('pointermove',e=>{
-   if(!drag){const z=zone(e);photo.style.cursor=cursors[z.dx+','+z.dy]||'grab';return;}
-   if(e.pointerId!==drag.id)return;
-   moved=true;
-   if(drag.resize){const {dx,dy,ax,ay}=drag;let s=0;
-    if(dx)s=Math.max(s,dx*(e.clientX-ax)/baseW);
-    if(dy)s=Math.max(s,dy*(e.clientY-ay)/baseH);
-    s=Math.max(.05,Math.min(16,s));scale=s;
-    const w=baseW*s,h=baseH*s,vw=document.documentElement.clientWidth||innerWidth;
-    panX=ax+dx*w/2-vw/2;panY=ay+dy*h/2-innerHeight/2;size();return;}
-   panX=drag.px+e.clientX-drag.x;panY=drag.py+e.clientY-drag.y;size();
-  });
-  const end=e=>{if(drag&&e.pointerId===drag.id){drag=null;photo.style.cursor='grab';}};
-  photo.addEventListener('pointerup',end);photo.addEventListener('pointercancel',end);
-  photo.addEventListener('wheel',e=>{
-   e.preventDefault();e.stopPropagation();
-   const old=scale,ns=Math.max(.05,Math.min(16,scale*(e.deltaY<0?1.16:1/1.16)));
-   if(ns===old)return;
-   const vw=document.documentElement.clientWidth||innerWidth;
-   const cx=vw/2+panX,cy=innerHeight/2+panY,k=ns/old;
-   panX=(cx+(e.clientX-cx)*(1-k))-vw/2;panY=(cy+(e.clientY-cy)*(1-k))-innerHeight/2;
-   scale=ns;moved=true;size();
-  },{passive:false});
-  photo.addEventListener('dblclick',e=>{e.preventDefault();e.stopPropagation();fit();});
+  host=hib219Handle?.host||null;
+  photo=hib219Handle?.image||null;
+  updateDiagButton();
+  return serial;
  }
-
-   /* ===== END 4A — IMAGE VIEWER LAYOUT / INTERACTION ===== */
   /* ===== START 4B — URL CANDIDATES / IMAGE PROBES ===== */
 function candidates(src){
   const match=new URL(src,location.href).pathname.match(imagePath);
@@ -290,6 +258,7 @@ function destinationOf(card,explicitUrl){
   * CPCR, card ownership, site settings and interaction isolation are untouched.
   */
  const posterCache=new Map(),posterPending=new Map();
+ const destTitleCache=new Map();   // HIB 3.1.333: dest -> {title,at}, same TTL as the poster-upgrade cache
  const POSITIVE_POSTER_TTL_MS=10*60*1000;
    /* ===== END 4C — CARD DESTINATION / PLAYER ASSOCIATION ===== */
   /* ===== START 4D — POSTER METADATA / FORMAT VARIANTS / IFRAME ADAPTERS ===== */
@@ -437,6 +406,91 @@ const origDims=new Map(); // original thumbnail url -> {width,height}, filled by
   * DO NOT select a larger unrelated image just because it is page metadata. */
    /* ===== END 4E — ARTWORK IDENTITY PROTECTION ===== */
   /* ===== START 4F — DESTINATION DISCOVERY / RC248 FALLBACK ===== */
+/* HIB 3.1.303: resolve the destination's full image via a user-IMPORTED sieve (Manage Tools > Image
+ * Sieve Rules), when one matches AND a safe native resolver exists for it (today: Sankaku/Idolcomplex's
+ * own post API). This is data-driven - which sites it covers depends only on what the user imports,
+ * never on a hostname check written into this file - so it stays generic as more native resolvers are
+ * added later. No imported sieve's own 'res' script is ever executed; see hib_sieve_compat.js. */
+/* HIB 3.1.310: a static fetch() of the destination page (sieveResolve above, and the existing
+ * destinationPoster heuristic below) can only ever see whatever image URL is in the page's RAW,
+ * un-rendered HTML - never the URL a site's own page JS swaps in afterward (confirmed real case:
+ * Sankaku's post page replaces its initial src with the true, uncompressed original only once the
+ * page actually renders and runs). hib_img_background.js already has a generic (same-origin only,
+ * not site-specific), proven mechanism for exactly this - hib-img-dynamic-gallery opens the
+ * destination in a background tab, lets it render, and reads the real DOM via hib_img_collect.js.
+ * It is slower (opens an actual tab, can take several seconds), so it is used as a late upgrade -
+ * the viewer opens immediately with whatever candidate is already found, then silently swaps to
+ * this one if/when it resolves something larger. */
+async function dynamicGalleryResolve(dest){
+ try{
+  if(!dest)return null;
+  const r=await browser.runtime.sendMessage({type:'hib-img-dynamic-gallery',url:dest});
+  if(!r||!r.ok||!Array.isArray(r.urls)||!r.urls.length){
+   console.info('[HIB IMAGE VERIFY]',{status:'DYNAMIC_GALLERY_NONE',destination:dest,error:r&&r.error});
+   return null;
+  }
+  /* HIB 3.1.330: used to probe only r.urls[0] - the collector can return more than one picture for
+   * a page (e.g. the reduced <img> AND a separate "Original:" link, now that hib_img_collect.js
+   * also looks for that), and the true original is not always listed first. Probe every candidate
+   * and keep the largest one that actually loads, instead of trusting page order.
+   * HIB 3.1.334: the real cause of a verified-but-still-tiny (392x150) result was never tab
+   * visibility - it was that probing used to happen HERE, with a fresh Image() on the GRID page,
+   * after hib_img_background.js had already closed the lookup tab. Some sites (Sankaku confirmed)
+   * serve the true file only to the document that actually offered the link; a background script
+   * now probes candidates from inside that tab itself, before closing it, and hands back already-
+   * verified dimensions in r.probed. Trust those first; only fall back to probing from here (the
+   * old behaviour) if the background probe couldn't run at all. */
+  let bestCandidate=null;
+  if(Array.isArray(r.probed)&&r.probed.length){
+   for(const c of r.probed){
+    console.info('[HIB IMAGE VERIFY]',{status:'DYNAMIC_GALLERY_CANDIDATE_VERIFIED',destination:dest,candidate:c.url,dimensions:[c.width,c.height]});
+    if(!bestCandidate||c.width*c.height>bestCandidate.width*bestCandidate.height)bestCandidate=c;
+   }
+   return bestCandidate;
+  }
+  for(const url of r.urls.slice(0,10)){   // a single post page rarely has more than a couple of real pictures; bounded so a large list never stalls the viewer
+   const probed=await probe(url);
+   console.info('[HIB IMAGE VERIFY]',{status:probed?'DYNAMIC_GALLERY_CANDIDATE_VERIFIED':'DYNAMIC_GALLERY_CANDIDATE_UNLOADABLE',destination:dest,candidate:url,dimensions:probed?[probed.width,probed.height]:null});
+   if(probed&&(!bestCandidate||probed.width*probed.height>bestCandidate.width*bestCandidate.height))bestCandidate=probed;
+  }
+  return bestCandidate;
+ }catch(error){console.info('[HIB IMAGE VERIFY]',{status:'DYNAMIC_GALLERY_ERROR',destination:dest,error:String(error)});return null;}
+}
+async function sieveResolve(dest,minArea=0){
+ try{
+  const compat=window.HIBSieveCompat;
+  if(!compat){console.info('[HIB IMAGE VERIFY]',{status:'SIEVE_COMPAT_NOT_LOADED',destination:dest});return null;}
+  if(!dest)return null;
+  const stored=(await browser.storage.local.get('hibSieveDefinitionsV1')).hibSieveDefinitionsV1;
+  if(!stored||typeof stored!=='object'||!Object.keys(stored).length){console.info('[HIB IMAGE VERIFY]',{status:'SIEVE_NONE_STORED',destination:dest});return null;}
+  const m=compat.match(compat.parse(stored),dest);
+  if(!m){console.info('[HIB IMAGE VERIFY]',{status:'SIEVE_NO_MATCH',destination:dest,storedNames:Object.keys(stored)});return null;}
+  if(!compat.sankakuCaptureInfo(m.captures)){
+   console.info('[HIB IMAGE VERIFY]',{status:'SIEVE_MATCHED_NO_NATIVE_RESOLVER',destination:dest,sieve:m.name});
+   return null;
+  }
+  const cookieToken=(document.cookie.match(/accessToken=([^;]+)/)||[])[1];
+  const manualToken=compat.extractManualToken(m.resolver);
+  const ranked=await compat.resolveSankaku(m.captures,cookieToken||manualToken);
+  if(!ranked||!ranked.length){console.info('[HIB IMAGE VERIFY]',{status:'SIEVE_API_FAILED',destination:dest,sieve:m.name});return null;}
+  /* HIB 3.1.327/328: a real capture showed the top-ranked candidate (file_url, "original" by
+   * naming convention) resolve to a 392x150 placeholder/broken image - the field NAME is not
+   * proof the file behind it is actually good. Try each ranked candidate in order. 3.1.327 only
+   * required >=300x150, which a SECOND real capture showed is exactly the broken placeholder's
+   * own height (150>=150 is true) - it was accepted as "plausible" on that technicality and
+   * sample_url never got tried at all. A candidate must now actually beat the caller's current
+   * best (minArea, e.g. the thumbnail already on screen) to be accepted - "plausible" is not
+   * good enough, it has to be a real upgrade - so a near-miss placeholder no longer stops the
+   * loop from reaching a genuinely better candidate further down the ranked list. */
+  for(const candidate of ranked){
+   const probed=await probe(candidate.url);
+   const big=probed&&probed.width>=300&&probed.height>=150&&probed.width*probed.height>minArea;
+   console.info('[HIB IMAGE VERIFY]',{status:big?'SIEVE_CANDIDATE_VERIFIED':(probed?'SIEVE_CANDIDATE_TOO_SMALL':'SIEVE_CANDIDATE_UNLOADABLE'),destination:dest,sieve:m.name,quality:candidate.quality,candidate:candidate.url,dimensions:probed?[probed.width,probed.height]:null});
+   if(big)return probed;
+  }
+  return null;
+ }catch(error){console.info('[HIB IMAGE VERIFY]',{status:'SIEVE_RESOLVE_ERROR',destination:dest,error:String(error)});return null;}
+}
 async function destinationPoster(card,originalUrl,explicitUrl){
   const dest=destinationOf(card,explicitUrl);
   if(!dest){console.info('[HIB IMAGE VERIFY]',{status:'DISCOVERY_SKIPPED',reason:'NO_SAME_ORIGIN_DESTINATION',original:originalUrl});return null;}
@@ -601,13 +655,24 @@ function endPending(){
    const original=await probe(media.src);
    if(original)best=original;
    console.info('[HIB IMAGE VERIFY]',{status:original?'TARGET_VERIFIED':'TARGET_DETECTED',original:media.src,dimensions:[best.width,best.height],destination:destinationOf(media.card,media.destination)});
-   // Protect responsiveness: use the card image if the destination takes too long.
-   const posterTask=destinationPoster(media.card,media.src,media.destination);
-   const waitStart=performance.now();
+   const dest=destinationOf(media.card,media.destination);
+   const sieveResult=await Promise.race([sieveResolve(dest,best.width*best.height),new Promise(resolve=>setTimeout(()=>resolve(null),6000))]);
+   let posterTask=null,posterResult=null;
    const timedOut={timeout:true};
-   const posterResult=await Promise.race([posterTask,new Promise(resolve=>setTimeout(()=>resolve(timedOut),3200))]);
+   if(sieveResult&&sieveResult.width>=300&&sieveResult.height>=150&&sieveResult.width*sieveResult.height>best.width*best.height){
+    best=sieveResult;
+    traceQuality(media,'SIEVE_SELECTED',{resolvedImageUrl:best.url,resolvedResolution:[best.width,best.height]});
+   }else{
+    // HIB 3.1.326: record WHY a sieve candidate was rejected (too small, or not an upgrade over
+    // the current best) - previously this case left no trace at all in qualityTraces, which is
+    // exactly the detail needed to diagnose a "sieve found something but it didn't get used" report.
+    if(sieveResult)traceQuality(media,'SIEVE_REJECTED',{resolvedImageUrl:sieveResult.url,resolvedResolution:[sieveResult.width,sieveResult.height],currentBestResolution:[best.width,best.height],reason:(sieveResult.width<300||sieveResult.height<150)?'below minimum size':'not larger than current best'});
+   // Protect responsiveness: use the card image if the destination takes too long.
+   posterTask=destinationPoster(media.card,media.src,media.destination);
+   const waitStart=performance.now();
+   const sankakuPost=/^https?:\/\/[^/]*sankakucomplex\.com\/(?:en\/)?posts\/[^/?#]+/i.test(dest||'');const posterWaitMs=sankakuPost?10000:3200;posterResult=await Promise.race([posterTask,new Promise(resolve=>setTimeout(()=>resolve(timedOut),posterWaitMs))]);
    const poster=posterResult===timedOut?null:posterResult;
-   console.info('[HIB IMAGE VERIFY]',{status:posterResult===timedOut?'DISCOVERY_TIMEOUT':poster?'CANDIDATE_RETURNED':'NO_MATCHING_CANDIDATE',waitMs:Math.round(performance.now()-waitStart),destination:destinationOf(media.card,media.destination),candidate:poster?.url||null,dimensions:poster?[poster.width,poster.height]:null});
+   console.info('[HIB IMAGE VERIFY]',{status:posterResult===timedOut?'DISCOVERY_TIMEOUT':poster?'CANDIDATE_RETURNED':'NO_MATCHING_CANDIDATE',waitMs:Math.round(performance.now()-waitStart),destination:dest,candidate:poster?.url||null,dimensions:poster?[poster.width,poster.height]:null});
    if(poster&&poster.width>=300&&poster.height>=150&&poster.width*poster.height>best.width*best.height){
     best=poster;
     traceQuality(media,'POSTER_SELECTED',{resolvedImageUrl:best.url,resolvedResolution:[best.width,best.height]});
@@ -621,6 +686,7 @@ function endPending(){
     const alternatives=await Promise.all([...sibling,...candidates(media.src)].map(probe));
     for(const alt of alternatives)
      if(alt&&alt.width*alt.height>best.width*best.height)best=alt;
+   }
    }
    // Video is a last resort, not an unconditional resolution upgrade.
    if(best.width>0&&best.width<300){
@@ -641,6 +707,25 @@ function endPending(){
    console.info('[HIB RC239 QUALITY] PREVIEW_READY',{thumbnail:media.src,selected:best.url,dimensions:[best.width,best.height]});
    const token=show(media);
    if(token===serial&&photo){photo.src=best.url;console.info('[HIB RC239 QUALITY] POPUP_OPENED',{selected:best.url});}
+   /* HIB 3.1.333: a real post title in the viewer's own title bar, independent of whichever image
+    * candidate (sieve/heuristic/dynamic-gallery) ends up winning. One extra request per post,
+    * cached the same way/TTL as the poster-upgrade cache so reopening the same card shortly after
+    * does not repeat it; document.title (the search-grid page, not the post) is used immediately
+    * as a placeholder until the real one arrives. */
+   if(hib219Handle)hib219Handle.setTitle(document.title);
+   if(dest){
+    const cached=destTitleCache.get(dest);
+    if(cached&&Date.now()-cached.at<POSITIVE_POSTER_TTL_MS){
+     if(token===serial&&hib219Handle?.isCurrent?.())hib219Handle.setTitle(cached.title);
+    }else{
+     fetchPosterDocument(dest,'destination').then(page=>{
+      const title=page?.doc?.title;
+      if(!title)return;
+      destTitleCache.set(dest,{title,at:Date.now()});
+      if(token===serial&&hib219Handle?.isCurrent?.())hib219Handle.setTitle(title);
+     }).catch(()=>{});
+    }
+   }
    if(posterResult===timedOut){
     // The wait ended first: the viewer is already open with the thumbnail. A larger verified image that arrives later replaces it.
     posterTask.then(late=>{
@@ -650,6 +735,25 @@ function endPending(){
      }
     }).catch(()=>{});
    }
+   // Always tried, regardless of which candidate is already shown: the dynamic-gallery check is
+   // the only one of the three that can see a site's own post-render image swap, so it can still
+   // find a genuine upgrade even when the sieve/heuristic candidate already looked acceptable.
+   // HIB 3.1.329: this is the only step that can ever see a site's post-render true original (the
+   // sieve/heuristic candidates above only ever see what a static fetch() can read, never what the
+   // page's own JS swaps in afterward) - but it was never traced either way, so a diagnostics
+   // capture taken before it finishes (it opens a real hidden tab, several seconds) showed nothing
+   // about it at all. Both outcomes are now recorded.
+   dynamicGalleryResolve(dest).then(late=>{
+    if(late&&late.width>=300&&late.height>=150&&late.width*late.height>best.width*best.height&&photo&&token===serial&&host&&host.isConnected){
+     best=late;photo.src=late.url;
+     console.info('[HIB IMAGE VERIFY]',{status:'DYNAMIC_GALLERY_UPGRADE_APPLIED',selected:late.url,dimensions:[late.width,late.height]});
+     traceQuality(media,'DYNAMIC_GALLERY_UPGRADE_APPLIED',{resolvedImageUrl:late.url,resolvedResolution:[late.width,late.height]});
+    }else if(late){
+     traceQuality(media,'DYNAMIC_GALLERY_NOT_BETTER',{resolvedImageUrl:late.url,resolvedResolution:[late.width,late.height],currentBestResolution:[best.width,best.height]});
+    }else{
+     traceQuality(media,'DYNAMIC_GALLERY_NO_RESULT',{currentBestResolution:[best.width,best.height]});
+    }
+   }).catch(()=>{});
    traceQuality(media,'PREVIEW_OPENED',{resolvedImageUrl:best.url,resolvedResolution:[best.width,best.height]});
   }catch(error){
    console.warn('[HIB RC239 QUALITY] PREPARE_FAILED',String(error));
@@ -659,17 +763,15 @@ function endPending(){
  const inViewer=e=>!!host&&e.composedPath().includes(host);
  function suppress(e){
   if(e.button!==2||e.shiftKey)return;
+  // HIB 3.1.324: the single shared gallery exclusively owns all input
+  // occurring inside its window. Never let card/video-site interception
+  // preempt gallery image reset, window-focus actions, or fullscreen rules.
+  if(inViewer(e))return;
   // SECTION 5 / VERIFIED VIDEO HANDOFF: the video controller claims only
   // cards whose media source passed its own probe. Image fallback stays intact.
   if(window.__HIB_HOVER_VIDEO__?.claimRightClick(e)){
    if(e.cancelable)e.preventDefault();
    e.stopImmediatePropagation();e.stopPropagation();
-   return;
-  }
-  if(inViewer(e)){ // right-click on the open viewer closes it
-   if(e.cancelable)e.preventDefault();
-   e.stopImmediatePropagation();e.stopPropagation();
-   if(e.type==='pointerdown')close();
    return;
   }
   const hit=cardAt(e);
@@ -703,30 +805,45 @@ function setViewerGate(active){
   }
  }
  async function refreshViewerGate(){
-  try{const result=await browser.runtime.sendMessage({type:'hib-rc153-read-activation',host:location.hostname});
-   setViewerGate(!!result?.effectiveVideoEnabled);
-  }catch{setViewerGate(false);}
+  try {
+   const [result, stored] = await Promise.all([
+    browser.runtime.sendMessage({
+     type:'hib-rc153-read-activation',
+     host:location.hostname
+    }),
+    browser.storage.local.get('hibImageSiteHosts')
+   ]);
+   const normalizeHost = value => String(value || '').trim()
+    .toLowerCase().replace(/^www\./, '').replace(/\.$/, '');
+   const host = normalizeHost(location.hostname);
+   const imageEnabled = Object.entries(stored.hibImageSiteHosts || {})
+    .some(([key, value]) => value === true && normalizeHost(key) === host);
+   setViewerGate(imageEnabled);
+  } catch (_) {
+   setViewerGate(false);
+  }
  }
-
  viewerEvents.push(['pointerdown',suppress],['mousedown',suppress],['contextmenu',suppress]);
- viewerEvents.push(['pointerdown',e=>{if(e.button===0&&host&&!inViewer(e))close();}]);
- viewerEvents.push(['keydown',e=>{if(e.key==='Escape')close();}]);
+ // HIB 3.1.325: HIB Gallery alone owns outside-click and keyboard dismissal.
+ // Card discovery must not close the shared window through competing handlers.
  // Ctrl + Right Shift = the same as a right-click on the card under the pointer (image popup; closes the popup when it is open).
  // The video hover script sees the key first and takes it when that card's video is verified after the hover.
  let lastPtr={x:-1,y:-1,t:null};
  viewerEvents.push(['pointermove',e=>{lastPtr={x:e.clientX,y:e.clientY,t:e.target};}]);
  viewerEvents.push(['keydown',e=>{
   if(!(e.code==='ShiftRight'||(e.key==='Shift'&&e.location===2))||!e.ctrlKey||e.altKey||e.metaKey||e.repeat)return;
-  if(host){e.preventDefault();close();return;}
+  if(host){return;}
   if(pendingCard)return;
   const el=document.elementFromPoint(lastPtr.x,lastPtr.y)||lastPtr.t;
   const hit=el?cardAt({target:el,clientX:lastPtr.x,clientY:lastPtr.y}):null;
   if(hit){e.preventDefault();e.stopImmediatePropagation();openStill(hit);}
  }]);
- viewerEvents.push(['resize',()=>{if(photo&&!moved)fit();else size();}]);
+ /* HIB 3.1.303: this called fit()/size() on window resize - neither function exists anywhere in
+  * this file (confirmed by search), so this has always thrown ReferenceError: size is not defined
+  * and never actually resized anything. Removed rather than guessing a reimplementation. */
  viewerEvents.push(['pagehide',()=>{++pendingRun;endPending();close();}]);
  browser.storage.onChanged.addListener((change,area)=>{
-  if(area==='local'&&['enabledSites','siteMediaModes','hibRc139ScanVideoHosts'].some(k=>k in change))refreshViewerGate();
+  if(area==='local'&&['enabledSites','siteMediaModes','hibRc139ScanVideoHosts','hibImageSiteHosts'].some(k=>k in change))refreshViewerGate();
  });
  refreshViewerGate();
 

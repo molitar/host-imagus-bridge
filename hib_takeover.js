@@ -16,7 +16,7 @@
    (document.body||document.documentElement).append(t);setTimeout(()=>t.remove(),9000);
   }catch(_){}
  }
- const kindOf=n=>{let p='';try{p=new URL(n).pathname.toLowerCase();}catch(_){}return /\.m3u8$/.test(p)?'hls':/\.mpd$/.test(p)?'dash':/\.(?:mp4|m4v|webm|ogv)$/.test(p)?'direct':'';};
+ const kindOf=n=>{let p='';try{p=new URL(n).pathname.toLowerCase();}catch(_){}return /\.m3u8$/.test(p)?'hls':/\.mpd$/.test(p)?'dash':/\.(?:mp4|m4v|webm|ogv|mov|mkv)$/.test(p)?'direct':'';};
  const pick=names=>{
   const ok=names.filter(n=>/^https:/i.test(n));
   const man=ok.find(n=>{const k=kindOf(n);return k==='hls'||k==='dash';});

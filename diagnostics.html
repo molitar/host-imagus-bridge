@@ -29,9 +29,12 @@ select{width:100%;min-width:0;border:1px solid #b8c2d0;border-radius:6px;backgro
 <section class="card" id="diagBox">
  <div class="sectionHead"><h2>Diagnostics (support only)</h2></div>
  <div class="row"><label for="diagmode" style="flex:1">Diagnostics mode</label><input type="checkbox" id="diagmode"></div>
- <div style="font-size:11px;color:#566275;margin:3px 0">Off by default. Turn on only when troubleshooting a bug report: it enables the tools below, including the stand-alone captured-stream player tab.</div>
+ <div class="row"><label for="autodiag" style="flex:1">Automatic diagnostic window</label><input type="checkbox" id="autodiag"></div>
+ <div style="font-size:11px;color:#566275;margin:3px 0">Developer TEST option. Opens the existing live card monitor for enabled video sites. Requires Diagnostics mode; OFF by default.</div>
+ <div style="font-size:11px;color:#566275;margin:3px 0">Off by default. Turn on only when troubleshooting a bug report: it enables the tools below.</div>
  <div class="row"><button class="btn" id="rc360copy">Copy Current Tab Diagnostics</button><button class="btn" id="rc360clear">Clear</button></div>
- <div class="row"><button class="btn" id="rc363play">Open diagnostics player tab</button></div>
+ <div class="sectionHead" style="margin-top:10px"><h2>Playback testers</h2></div>
+ <div class="row"><button class="btn" id="hevcLabTest" type="button">Test HEVC Decoder (WASM)</button><button class="btn" id="urlPlayTest" type="button">Direct URL playback test</button></div>
 </section>
 <div id="status" role="status"></div>
 <script src="diagnostics.js"></script></body></html>

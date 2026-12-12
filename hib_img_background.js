@@ -1,3 +1,11 @@
+/* HIB 3.1.277: Exact configured image-host domain or label-boundary subdomain.
+ * Never assume CDN server prefixes. Do not weaken path/protocol/content checks. */
+function hib277HostMatches(host, base) {
+  const h = String(host || "").toLowerCase().replace(/\.$/, "");
+  const b = String(base || "").toLowerCase();
+  return h === b || h.endsWith("." + b);
+}
+
 /* ===== START IMAGE SECTION - WRAPPED-IMAGE RESOLVERS, BACKGROUND SIDE (hib_img_background.js) =====
  * Brought in from Host_Imagus_Bridge_v2.1.5 (background.js). Everything lives inside ONE function scope so none of its names can collide with the video
  * section's background scripts. Message types answered here: hib-v2-resolve-dlsite, -xxpics, -chain (ouo.io), -imgpv, -generic.
@@ -84,6 +92,46 @@ let hibV218Watchdog =
 const hibV218Waiters =
   [];
 
+/* HIB 3.1.251: read-only scheduler diagnostics.
+ * No resolver scheduling or tab ownership behavior changed.
+ */
+globalThis.hib251SchedulerState = async function () {
+  const tabs = await browser.tabs.query({});
+  const owned = hibV218OwnedTabId;
+  return {
+    version: browser.runtime.getManifest().version,
+    busy: hibV218Busy,
+    ownedTabId: owned,
+    ownedTabExists: typeof owned === "number" &&
+      tabs.some(tab => tab.id === owned),
+    queued: hibV218Waiters.length,
+    dlsiteBusy: hibImgDlsiteBusy,
+    ownedLost: hibImgOwnedLost,
+    dlsiteInflight: dlsiteInflight.size,
+    dlsiteWorkers: {
+      active: hib256DlsiteActive,
+      queued: hib256DlsiteQueue.length,
+      jobs: Array.from(hib256DlsiteJobs.values(), job => ({
+        id: job.serial, product: job.target.productId,
+        state: job.state, tabId: job.currentId,
+        reopenCount: job.reopenCount
+      }))
+    },
+    activeDlsiteTabs: tabs.filter(tab => {
+      try {
+        return /(^|\.)dlsite\.com$/i.test(
+          new URL(tab.url || tab.pendingUrl || "").hostname
+        );
+      } catch (_) {
+        return false;
+      }
+    }).map(tab => ({
+      id: tab.id,
+      status: tab.status
+    }))
+  };
+};
+
 const hibV218Children =
   new Set();
 
@@ -113,6 +161,10 @@ let hibV221OwnedWindowId =
  * closed (the resolver adopts it), and the slot is released when the resolve ends (see resolveDlsite below). Without such an add-on nothing changes. */
 let hibImgDlsiteBusy = 0;
 let hibImgOwnedLost = false;
+/* HIB 3.1.252: Missing-root grace period, measured independently
+ * of the resolver's normal 20-second gallery timeout. */
+let hib252OwnedLostAt = 0;
+const HIB252_REPLACEMENT_GRACE_MS = 3500;
 
 async function hibV218Acquire() {
   if (!hibV218Busy) {
@@ -170,10 +222,13 @@ function hibV218Release(reason) {
     null;
 
   if (hibV218Waiters.length) {
-    /* IMAGE SECTION: newest request first. Only one resolver tab runs at a time; the link the user is hovering NOW must not wait behind older
-     * hovers from other pages (their spinners may already be gone). Older jobs still run afterwards (each has its own 10 s start check). */
+    /* HIB 3.1.250: FIFO scheduling.
+     * Requests are already queued by hibV218Acquire().
+     * Serve the oldest waiter first; do not starve existing scans.
+     * Keep the single-owner lock until tab ownership is refactored.
+     */
     const next =
-      hibV218Waiters.pop();
+      hibV218Waiters.shift();
 
     next();
 
@@ -668,10 +723,15 @@ browser.tabs.onActivated.addListener(
      */
     if (
       isResolver &&
-      hibV221OwnedHost === "nhplayer.com"
+      (hibV221OwnedHost === "nhplayer.com" ||
+       hibV221OwnedHost === "imagetwist.com")
     ) {
+      /* HIB v3.1.271: allow manual inspection of an unfocused
+       * ImageTwist resolver tab. Keep the tab lifecycle unchanged.
+       */
       console.log(
-        "[HIB v2.1.5 owner] NHPlayer tab selected for inspection:",
+        "[HIB v3.1.271 owner] Resolver tab selected for inspection:",
+        hibV221OwnedHost,
         activeInfo.tabId
       );
       return;
@@ -718,6 +778,7 @@ browser.tabs.onCreated.addListener(
     ) {
       return;
     }
+    if (hib256DlsiteTrackedTabs.has(tab.id)) return;
 
     const sameWindow =
       hibV221OwnedWindowId === null ||
@@ -742,7 +803,8 @@ browser.tabs.onCreated.addListener(
     if (
       (rootChild ||
       descendant) &&
-      hibImgDlsiteBusy === 0          /* IMAGE SECTION: during DLsite a neighbour tab may be the replacement of the resolver tab - never close it here */
+      hibImgDlsiteBusy === 0 &&
+      hib256DlsiteActive === 0        /* Preserve DLsite replacement tabs while the active HIB256 worker is scanning. */
     ) {
       hibV218Children.add(
         tab.id
@@ -853,6 +915,7 @@ async function hibV221SweepNoOpenerOrphans() {
     ) {
       continue;
     }
+    if (hib256DlsiteTrackedTabs.has(tab.id)) continue;
 
     let host =
       "";
@@ -917,6 +980,12 @@ browser.tabs.onRemoved.addListener(
 
     if (hibImgDlsiteBusy > 0) {                 /* IMAGE SECTION: DLsite still running - decide at its end, keep the replacement tab */
       hibImgOwnedLost = true;
+      hib252OwnedLostAt = Date.now();
+      console.warn(
+        "[HIB DLsite] Owned resolver tab disappeared:",
+        tabId,
+        "replacement grace=" + HIB252_REPLACEMENT_GRACE_MS + "ms"
+      );
       return;
     }
 
@@ -960,6 +1029,97 @@ const dlsiteInflight =
 const dlsiteCache =
   new Map();
 
+/* HIB 3.1.249: persistent DLsite gallery cache.
+ * Completed, validated galleries survive extension/background restarts.
+ * Ordinary cookie expiration and replacement must not clear them.
+ * Explicit cookie deletion invalidates only this DLsite cache namespace.
+ */
+const HIB249_DLSITE_CACHE_PREFIX = "hib249DlsiteResolvedV1:";
+const HIB240_DLSITE_OLD_PREFIX = "hib226DlsiteResolvedV1:";
+
+function hib249DlsiteCacheKey(url) {
+  return HIB249_DLSITE_CACHE_PREFIX + encodeURIComponent(url);
+}
+
+function hib249ValidDlsiteResult(r, url) {
+  return !!(
+    r &&
+    r.ok === true &&
+    r.pageUrl === url &&
+    typeof r.mainUrl === "string" &&
+    /^https:\/\/img\.dlsite\.jp\//i.test(r.mainUrl) &&
+    Array.isArray(r.galleryUrls) &&
+    r.galleryUrls.length > 0 &&
+    r.galleryUrls.length <= 300 &&
+    r.galleryUrls.every(u =>
+      typeof u === "string" &&
+      /^https:\/\/img\.dlsite\.jp\//i.test(u)
+    )
+  );
+}
+
+async function hib249GetPersistentDlsite(url) {
+  const key = hib249DlsiteCacheKey(url);
+  const stored = await browser.storage.local.get(key);
+  const result = stored[key];
+  if (!hib249ValidDlsiteResult(result, url)) return null;
+  dlsiteCache.set(url, result);
+  console.info("[HIB DLsite cache] Persistent HIT:", url);
+  return result;
+}
+
+async function hib249SavePersistentDlsite(url, result) {
+  if (!hib249ValidDlsiteResult(result, url)) return false;
+  await browser.storage.local.set({
+    [hib249DlsiteCacheKey(url)]: result
+  });
+  console.info(
+    "[HIB DLsite cache] Persistent SAVED:",
+    url, result.galleryUrls.length
+  );
+  return true;
+}
+
+async function hib249ClearPersistentDlsite(reason) {
+  dlsiteCache.clear();
+  const stored = await browser.storage.local.get(null);
+  const keys = Object.keys(stored).filter(key =>
+    key.startsWith(HIB249_DLSITE_CACHE_PREFIX)
+  );
+  if (keys.length) await browser.storage.local.remove(keys);
+  console.info(
+    "[HIB DLsite cache] Explicit deletion invalidation:",
+    reason, keys.length
+  );
+}
+
+async function hib240PurgeLegacyDlsite() {
+  try {
+    const stored = await browser.storage.local.get(null);
+    const keys = Object.keys(stored).filter(key =>
+      key.startsWith(HIB240_DLSITE_OLD_PREFIX) ||
+      key.startsWith(HIB249_DLSITE_CACHE_PREFIX)
+    );
+    if (keys.length) await browser.storage.local.remove(keys);
+  } catch (error) {
+    console.warn(
+      "[HIB DLsite cache] Legacy cleanup failed:",
+      String(error)
+    );
+  }
+}
+void hib240PurgeLegacyDlsite();
+
+/* HIB 3.1.252: Firefox reports cookie removal with
+ * cause="explicit" for website-initiated deletion too.
+ * Do not automatically erase extension-owned DLsite galleries
+ * when ordinary browsing changes DLsite cookies.
+ *
+ * Browser website-data clearing cannot be reliably detected
+ * from cookies.onChanged alone. Cached galleries remain in
+ * extension storage until that storage is explicitly cleared.
+ */
+
 const xxpicsInflight =
   new Map();
 
@@ -992,13 +1152,15 @@ function normalizeDlsiteUrl(value) {
       .toLowerCase()
       .replace(/^www\./, "");
 
-  if (host !== "dlsite.com") {
+  if (!hib277HostMatches(host, "dlsite.com")) {
     return null;
   }
 
+  // HIB372_DLSITE_ANY_PREFIX: any two-letter DLsite product-id prefix
+  // (RJ, VJ, BJ, RE, RG, ...), not just RJ - see hib_img_content.js.
   const match =
     url.pathname.match(
-      /\/product_id\/(RJ\d+)\.html/i
+      /\/product_id\/([A-Za-z]{2}\d+)\.html/i
     );
 
   if (!match) {
@@ -1008,11 +1170,26 @@ function normalizeDlsiteUrl(value) {
   const productId =
     match[1].toUpperCase();
 
+  // HIB348_DLSITE_CATEGORY: use the real category segment from the source
+  // link; a product that isn't under /maniax/ bounces to the DLsite
+  // homepage when rewritten there with a hardcoded category.
+  const categoryMatch =
+    url.pathname.match(
+      /^\/([a-z0-9_-]+)\/work\//i
+    );
+
+  const category =
+    categoryMatch
+      ? categoryMatch[1].toLowerCase()
+      : "maniax";
+
   return {
     productId,
 
     url:
-      "https://www.dlsite.com/maniax/work/=/product_id/" +
+      "https://www.dlsite.com/" +
+      category +
+      "/work/=/product_id/" +
       productId +
       ".html"
   };
@@ -1028,7 +1205,7 @@ function sameDlsiteProduct(a, b) {
   return (
     aa &&
     bb &&
-    aa.url === bb.url
+    aa.productId === bb.productId
   );
 }
 
@@ -1387,6 +1564,48 @@ async function inspectDlsite(
             item.url
         );
 
+
+    // HIB343_DLSITE_VIDEO: discover explicit HTTPS MP4 sources.
+    const videoSource = (() => {
+      const candidates = [];
+      for (const el of document.querySelectorAll(
+        'video[src],video source[src],video[data-src],'
+        + 'video source[data-src],meta[property="og:video"],'
+        + 'meta[property="og:video:url"]'
+      )) {
+        const value = el.getAttribute("src")
+          || el.getAttribute("data-src")
+          || el.getAttribute("content");
+        if (value) candidates.push(value);
+      }
+      for (const raw of candidates) {
+        try {
+          const u = new URL(raw, location.href);
+          if (u.protocol !== "https:") continue;
+          if (!/(?:^|\.)dlsite\.(?:com|jp)$/i.test(u.hostname)) continue;
+          if (!/\.mp4$/i.test(u.pathname)) continue;
+          return {url:u.href};
+        } catch (_) {}
+      }
+      // HIB344_CHOBIT: source-derived embed, not a guessed URL.
+      for (const frame of document.querySelectorAll("iframe")) {
+        const raw = frame.getAttribute("src")
+          || frame.getAttribute("data-src")
+          || frame.getAttribute("data-lazy-src");
+        if (!raw) continue;
+        try {
+          const u = new URL(raw, location.href);
+          if (u.protocol !== "https:") continue;
+          if (!["chobit.cc","www.chobit.cc"].includes(
+                u.hostname.toLowerCase())) continue;
+          if (!/^\/embed\/[a-z0-9/_-]+\/?$/i.test(u.pathname))
+            continue;
+          return {embed:u.href};
+        } catch (_) {}
+      }
+      return null;
+    })();
+
     return {
       href:
         location.href,
@@ -1401,6 +1620,7 @@ async function inspectDlsite(
         main,
 
       galleryUrls,
+      videoPreview: videoSource,
 
       imageCount:
         document.images.length
@@ -1435,6 +1655,131 @@ async function inspectDlsite(
     : null;
 }
 
+
+/* HIB344_CHOBIT: resolve optional DLsite Chobit preview.
+ * No extra tab, video-file download, or synthetic product URL.
+ * Failure leaves the existing image gallery unchanged.
+ */
+/* HIB347_LATE_CHOBIT: inspect after images load.
+ * Late iframe injection must not discard a valid image gallery.
+ */
+async function hib347LateDlsiteVideo(tabId, productId, early) {
+  if (early) return early;
+  // HIB350_VIDEO_RETRY: 8 attempts over ~5.6s - a heavily ad-tracked page
+  // (dozens of analytics/ad scripts still loading) can push chobit's own
+  // embed iframe several seconds past the point the image gallery settles.
+  for (let attempt = 0; attempt < 8; attempt++) {
+    try {
+      const latest = await inspectDlsite(tabId, productId);
+      if (latest && latest.videoPreview) {
+        console.info("[HIB347] LATE VIDEO FOUND", productId, attempt);
+        return latest.videoPreview;
+      }
+    } catch (error) {
+      console.debug("[HIB347] video inspection pending",
+        productId, String(error));
+    }
+    if (attempt < 7)
+      await new Promise(resolve => setTimeout(resolve, 700));
+  }
+  console.info("[HIB347] NO VIDEO AFTER RECHECK", productId);
+  return null;
+}
+
+async function hib344ResolveDlsiteVideo(candidate) {
+  if (!candidate) return null;
+  if (candidate.url && !candidate.embed) return candidate;
+
+  try {
+    const embed = new URL(candidate.embed);
+    if (embed.protocol !== "https:" ||
+        !["chobit.cc","www.chobit.cc"].includes(
+          embed.hostname.toLowerCase()) ||
+        !/^\/embed\/[a-z0-9/_-]+\/?$/i.test(embed.pathname))
+      return null;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    let response;
+    try {
+      response = await fetch(embed.href, {
+        method:"GET",
+        credentials:"omit",
+        redirect:"follow",
+        signal:controller.signal
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (!response.ok) return null;
+    const finalUrl = new URL(response.url);
+    if (!["chobit.cc","www.chobit.cc"].includes(
+          finalUrl.hostname.toLowerCase()))
+      return null;
+
+    const html = await response.text();
+    if (html.length > 300000) return null;
+
+    const doc = new DOMParser().parseFromString(
+      html, "text/html"
+    );
+    const sources = [...doc.querySelectorAll("video source[src]")]
+      .map(el => {
+        try {
+          const u = new URL(el.getAttribute("src"), embed.href);
+          if (u.protocol !== "https:" ||
+              u.hostname.toLowerCase() !== "file.chobit.cc" ||
+              !/\.mp4$/i.test(u.pathname))
+            return null;
+          return {
+            url:u.href,
+            preferred:el.getAttribute("data-default") === "true",
+            width:Number(el.getAttribute("data-width")) || 0
+          };
+        } catch (_) {
+          return null;
+        }
+      }).filter(Boolean);
+
+    if (!sources.length) return null;
+
+    // Chobit's own default quality wins.
+    const selected = sources.find(s => s.preferred)
+      || sources.find(s => s.width === 1280)
+      || sources[0];
+
+    let poster;
+    const rawPoster =
+      doc.querySelector("video[data-poster]")
+        ?.getAttribute("data-poster")
+      || doc.querySelector('meta[itemprop="thumbnailUrl"]')
+        ?.getAttribute("content");
+
+    if (rawPoster) {
+      try {
+        const u = new URL(rawPoster, embed.href);
+        if (u.protocol === "https:" &&
+            u.hostname.toLowerCase() === "file.chobit.cc" &&
+            /\.(?:jpe?g|png|webp)$/i.test(u.pathname))
+          poster = u.href;
+      } catch (_) {}
+    }
+
+    console.info("[HIB Chobit] MP4 discovered", {
+      embed:embed.pathname,
+      quality:selected.width,
+      poster:!!poster
+    });
+
+    return {url:selected.url,poster};
+  } catch (error) {
+    console.info("[HIB Chobit] No usable preview",
+      String(error).slice(0,120));
+    return null;
+  }
+}
+
 /* IMAGE SECTION: loads every picture address inside the resolver tab itself (so the browser has them in cache with the DLsite referrer) and answers when all are
  * loaded or failed, or after 15 s. Never throws: a problem here only means "do not wait". */
 async function hibImgDlsiteWaitImages(tabId, mainUrl, gallery) {
@@ -1457,24 +1802,14 @@ async function hibImgDlsiteWaitImages(tabId, mainUrl, gallery) {
 }
 
 async function resolveDlsite(pageUrl) {
-  hibImgDlsiteBusy++;
+  /* HIB 256: DLsite jobs no longer use the global resolver owner. */
   hibImgTrace("RESOLVE_START", { key: pageUrl, kind: "dlsite" });
   try {
-    const r = await resolveDlsiteCore(pageUrl);
+    const r = await hib256QueueDlsite(pageUrl);
     hibImgTrace("RESOLVE_DONE", { key: pageUrl, kind: "dlsite", ok: !!(r && r.ok !== false), images: r && r.gallery ? r.gallery.length : undefined });
     return r;
   }
   catch (error) { hibImgTrace("RESOLVE_FAILED", { key: pageUrl, kind: "dlsite", error: String(error && error.message || error).slice(0, 160) }); throw error; }
-  finally {
-    hibImgDlsiteBusy--;
-    if (hibImgOwnedLost && hibImgDlsiteBusy === 0) {      /* the owned tab vanished earlier and its release was postponed to here */
-      hibImgOwnedLost = false;
-      try { await hibV221SweepNoOpenerOrphans(); } catch (e) {}
-      hibV221OwnedHost = "";
-      hibV221OwnedWindowId = null;
-      hibV218Release("dlsite owned tab replaced - resolve finished");
-    }
-  }
 }
 async function resolveDlsiteCore(
   pageUrl
@@ -1484,21 +1819,9 @@ async function resolveDlsiteCore(
       pageUrl
     );
 
-  if (!target) {
-    throw new Error(
-      "Invalid DLsite URL"
-    );
-  }
-
-  if (
-    dlsiteCache.has(
-      target.url
-    )
-  ) {
-    return dlsiteCache.get(
-      target.url
-    );
-  }
+  /* HIB 3.1.253: The source website owns gallery caching.
+   * A missing origin cache entry requires a fresh scan.
+   */
 
   const preexistingIds =
     await snapshotExactDlsiteTabs(
@@ -1554,6 +1877,24 @@ async function resolveDlsiteCore(
       Date.now() - started <
       20000
     ) {
+      /* HIB 3.1.252: An owned tab disappeared and was not
+       * replaced. Stop this scan instead of retaining the sole
+       * resolver slot for the remaining timeout.
+       * The adoption check continues during the grace period.
+       */
+      if (
+        hibImgOwnedLost &&
+        hib252OwnedLostAt > 0 &&
+        Date.now() - hib252OwnedLostAt >=
+          HIB252_REPLACEMENT_GRACE_MS
+      ) {
+        console.warn(
+          "[HIB DLsite] Replacement not found; aborting stalled scan:",
+          target.url
+        );
+        break;
+      }
+
       let liveTab =
         null;
 
@@ -1582,6 +1923,13 @@ async function resolveDlsiteCore(
         if (adopted) {
           resolverTabId =
             adopted.id;
+          /* HIB 3.1.252: Successful replacement adoption
+           * cancels the missing-tab grace period. */
+          if (hibImgOwnedLost) {
+            hibV218OwnedTabId = adopted.id;
+            hibImgOwnedLost = false;
+            hib252OwnedLostAt = 0;
+          }
 
           ownedIds.add(
             adopted.id
@@ -1680,6 +2028,11 @@ async function resolveDlsiteCore(
 
                 galleryUrls:
                   gallery,
+                videoPreview: await hib344ResolveDlsiteVideo(
+                  await hib347LateDlsiteVideo(
+                    resolverTabId, target.productId, info.videoPreview
+                  )
+                ),
 
                 pollCount:
                   Math.floor(
@@ -1693,10 +2046,7 @@ async function resolveDlsiteCore(
                   info.href
               };
 
-              dlsiteCache.set(
-                target.url,
-                result
-              );
+              /* Cached by source-site content script. */
 
               console.log(
                 "[HIB v2.1.5 background] DLsite ACTUAL PICTURES READY:",
@@ -1725,6 +2075,12 @@ async function resolveDlsiteCore(
 
       await sleep(
         500
+      );
+    }
+
+    if (hibImgOwnedLost && hib252OwnedLostAt > 0) {
+      throw new Error(
+        "DLsite resolver tab disappeared without a replacement"
       );
     }
 
@@ -1758,6 +2114,217 @@ async function resolveDlsiteCore(
   }
 }
 
+/* HIB 3.1.256 — DLsite-only, two-slot FIFO scan workers.
+ * Independent of the legacy global owner lock used by other image hosts.
+ * A job owns only the tab IDs it created or positively adopted.
+ */
+const hib256DlsiteQueue = [];
+const hib256DlsiteJobs = new Map();
+const hib256DlsiteTrackedTabs = new Set();
+const HIB256_DLSITE_SLOTS = 2;
+const HIB256_SCAN_MS = 35000;
+const HIB256_REPLACE_WAIT_MS = 3500;
+let hib256DlsiteActive = 0;
+let hib256DlsiteSerial = 0;
+
+function hib256QueueDlsite(pageUrl) {
+  const target = normalizeDlsiteUrl(pageUrl);
+  if (!target) return Promise.reject(new Error("Invalid DLsite product URL"));
+  return new Promise((resolve, reject) => {
+    const job = {
+      serial: ++hib256DlsiteSerial,
+      target, resolve, reject,
+      state: "queued", currentId: null, windowId: null,
+      knownIds: new Set(), preexisting: new Set(),
+      reopenCount: 0
+    };
+    hib256DlsiteJobs.set(job.serial, job);
+    hib256DlsiteQueue.push(job);
+    hib256DispatchDlsite();
+  });
+}
+
+function hib256DispatchDlsite() {
+  while (hib256DlsiteActive < HIB256_DLSITE_SLOTS && hib256DlsiteQueue.length) {
+    const job = hib256DlsiteQueue.shift();
+    hib256DlsiteActive++;
+    job.state = "running";
+    console.info("[HIB 256 DLsite] START", job.serial, job.target.productId,
+      "active=", hib256DlsiteActive, "queued=", hib256DlsiteQueue.length);
+    /* The separate async task always releases its own slot, even if a
+     * content sender has navigated away or the resolver tab has vanished. */
+    void (async () => {
+      try { job.resolve(await hib256RunDlsiteJob(job)); }
+      catch (error) { job.reject(error); }
+      finally {
+        job.state = "finished";
+        hib256DlsiteJobs.delete(job.serial);
+        hib256DlsiteActive--;
+        hib256DispatchDlsite();
+      }
+    })();
+  }
+}
+
+async function hib256GetTab(id) {
+  if (!Number.isInteger(id)) return null;
+  try { return await browser.tabs.get(id); }
+  catch (_) { return null; }
+}
+
+async function hib256CreateDlsiteTab(job) {
+  const tab = await browser.tabs.create({url: job.target.url, active: false});
+  if (!tab || !Number.isInteger(tab.id))
+    throw new Error("DLsite tab creation returned no tab ID");
+  job.currentId = tab.id;
+  job.windowId = tab.windowId;
+  job.knownIds.add(tab.id);
+  hib256DlsiteTrackedTabs.add(tab.id);
+  console.info("[HIB 256 DLsite] OPEN", job.serial, tab.id, job.target.productId);
+  return tab;
+}
+
+/* A container extension can close our initial tab and create a replacement.
+ * Only consider tabs absent before the scan, in the same window, with the
+ * EXACT RJ product, not owned by a different HIB DLsite job, and inactive.
+ * Never adopt/close tabs that the user already had open. */
+async function hib256FindReplacement(job) {
+  const tabs = await browser.tabs.query({});
+  const matches = tabs.filter(tab =>
+    Number.isInteger(tab.id) &&
+    !job.preexisting.has(tab.id) &&
+    !job.knownIds.has(tab.id) &&
+    !hib256DlsiteTrackedTabs.has(tab.id) &&
+    sameDlsiteProduct(tab.url || tab.pendingUrl || "", job.target.url)
+  ).sort((a,b) => b.id - a.id);
+  if (!matches.length) {
+    console.warn("[HIB 256 DLsite] REPLACEMENT DIAGNOSTICS", job.serial,
+      tabs.filter(tab => Number.isInteger(tab.id) &&
+        !job.preexisting.has(tab.id) &&
+        !job.knownIds.has(tab.id))
+      .map(tab => ({
+        id: tab.id,
+        windowId: tab.windowId,
+        active: tab.active,
+        url: (() => {
+          try {
+            const u = new URL(tab.url || tab.pendingUrl || "");
+            return u.hostname + u.pathname;
+          } catch (_) { return "(unavailable)"; }
+        })(),
+        pendingUrl: (() => {
+          try {
+            const u = new URL(tab.pendingUrl || "");
+            return u.hostname + u.pathname;
+          } catch (_) { return "(unavailable)"; }
+        })()
+      })).slice(0, 20));
+    return null;
+  }
+  const tab = matches[0];
+  job.currentId = tab.id;
+  job.knownIds.add(tab.id);
+  hib256DlsiteTrackedTabs.add(tab.id);
+  console.info("[HIB 256 DLsite] ADOPT", job.serial, tab.id);
+  return tab;
+}
+
+async function hib256RunDlsiteJob(job) {
+  const {target} = job;
+  const begun = Date.now();
+  let lastInfo = null;
+  let signature = "";
+  let stable = 0;
+  let lostAt = 0;
+  try {
+    const existing = await browser.tabs.query({});
+    for (const tab of existing) {
+      if (Number.isInteger(tab.id)) job.preexisting.add(tab.id);
+    }
+    await hib256CreateDlsiteTab(job);
+    while (Date.now() - begun < HIB256_SCAN_MS) {
+      let tab = await hib256GetTab(job.currentId);
+      if (tab && !sameDlsiteProduct(tab.url || tab.pendingUrl || "", target.url)) {
+        /* about:blank is normal during navigation; don't discard a
+         * tab that is still loading the requested product. */
+        if (tab.url && tab.url !== "about:blank" &&
+            tab.status === "complete") {
+          console.warn("[HIB 256 DLsite] unexpected page", job.serial, tab.url);
+        }
+      }
+      if (!tab) {
+        if (!lostAt) {
+          lostAt = Date.now();
+          console.warn("[HIB 256 DLsite] LOST", job.serial, job.currentId);
+        }
+        const adopted = await hib256FindReplacement(job);
+        if (adopted) {
+          tab = adopted;
+          lostAt = 0;
+          stable = 0;
+          signature = "";
+        } else if (Date.now() - lostAt >= HIB256_REPLACE_WAIT_MS) {
+          throw new Error("DLsite replacement tab not found; refusing to open duplicate");
+        }
+      } else {
+        lostAt = 0;
+        try {
+          const info = await inspectDlsite(job.currentId, target.productId);
+          if (info) {
+            lastInfo = info;
+            const gallery = Array.isArray(info.galleryUrls) ? info.galleryUrls : [];
+            if (info.mainUrl && gallery.length) {
+              const next = JSON.stringify(gallery);
+              stable = signature === next ? stable + 1 : 1;
+              signature = next;
+              if (stable >= 3) {
+                await hibImgDlsiteWaitImages(job.currentId, info.mainUrl, gallery);
+                console.info("[HIB 256 DLsite] READY", job.serial, gallery.length);
+                return {
+                  ok: true, pageUrl: target.url, productId: target.productId,
+                  mainUrl: info.mainUrl, galleryUrls: gallery,
+                  videoPreview: await hib344ResolveDlsiteVideo(
+                    await hib347LateDlsiteVideo(
+                      job.currentId, target.productId, info.videoPreview
+                    )
+                  ),
+                  pollCount: Math.floor((Date.now() - begun) / 500),
+                  resolverDocumentUrl: info.href
+                };
+              }
+            } else {
+              signature = "";
+              stable = 0;
+            }
+          }
+        } catch (error) {
+          console.debug("[HIB 256 DLsite] DOM pending", job.serial, String(error));
+        }
+      }
+      await sleep(500);
+    }
+    throw new Error("DLsite gallery timeout (language/consent page or images unavailable): " +
+      String(lastInfo && lastInfo.href || target.url));
+  } finally {
+    /* Keep cleanup bounded and local. No shared owner lock is released here. */
+    for (const id of job.knownIds) {
+      hib256DlsiteTrackedTabs.delete(id);
+      if (job.preexisting.has(id)) continue;
+      try {
+        const tab = await browser.tabs.get(id);
+        if (tab.active) {
+          console.warn("[HIB 256 DLsite] KEEP active tab", job.serial, id);
+          continue;
+        }
+        await browser.tabs.remove(id);
+      } catch (_) {}
+    }
+    console.info("[HIB 256 DLsite] DONE", job.serial,
+      "active=", hib256DlsiteActive - 1);
+  }
+}
+
+
 function normalizeXxPicsUrl(value) {
   let url;
 
@@ -1774,7 +2341,7 @@ function normalizeXxPicsUrl(value) {
       .toLowerCase()
       .replace(/^www\./, "");
 
-  if (host !== "xxpics.org") {
+  if (!hib277HostMatches(host, "xxpics.org")) {
     return null;
   }
 
@@ -2481,7 +3048,7 @@ function hibV210NormalizeOuo(value) {
       .toLowerCase()
       .replace(/^www\./, "");
 
-  if (host !== "ouo.io") {
+  if (!hib277HostMatches(host, "ouo.io")) {
     return null;
   }
 
@@ -2535,23 +3102,13 @@ function hibV210SupportedDestination(value) {
   }
 
   return (
-    host === "ouo.io" ||
-    host === "turboimagehost.com" ||
-    host.endsWith(
-      ".turboimg.net"
-    ) ||
-    host === "imagehost.website" ||
-    host.endsWith(
-      ".imagehost.website"
-    ) ||
-    host === "orangepix.is" ||
-    host.endsWith(
-      ".orangepix.is"
-    ) ||
-    host === "imgpv.com" ||
-    host.endsWith(
-      ".imgpv.com"
-    )
+    hib277HostMatches(host, "ouo.io") ||
+    hib277HostMatches(host, "ouo.press") ||
+    hib277HostMatches(host, "turboimagehost.com") ||
+    hib277HostMatches(host, "turboimg.net") ||
+    hib277HostMatches(host, "imagehost.website") ||
+    hib277HostMatches(host, "orangepix.is") ||
+    hib277HostMatches(host, "imgpv.com")
   );
 }
 
@@ -2568,9 +3125,7 @@ function hibV210TerminalImage(value) {
     hibV210Host(value);
 
   if (
-    host.endsWith(
-      ".turboimg.net"
-    )
+    hib277HostMatches(host, "turboimg.net")
   ) {
     return (
       /\/sp\//i.test(
@@ -2583,10 +3138,7 @@ function hibV210TerminalImage(value) {
   }
 
   if (
-    host === "imagehost.website" ||
-    host.endsWith(
-      ".imagehost.website"
-    )
+    hib277HostMatches(host, "imagehost.website")
   ) {
     return (
       !/\.th\.(?:jpe?g|png|gif|webp)(?:$|[?#])/i.test(
@@ -2596,10 +3148,7 @@ function hibV210TerminalImage(value) {
   }
 
   if (
-    host === "orangepix.is" ||
-    host.endsWith(
-      ".orangepix.is"
-    )
+    hib277HostMatches(host, "orangepix.is")
   ) {
     return (
       !/\.th\.(?:jpe?g|png|gif|webp)(?:$|[?#])/i.test(
@@ -2609,15 +3158,44 @@ function hibV210TerminalImage(value) {
   }
 
   if (
-    host === "imgpv.com" ||
-    host.endsWith(
-      ".imgpv.com"
-    )
+    hib277HostMatches(host, "imgpv.com")
   ) {
     return true;
   }
 
-  return false;
+  if (
+    hib277HostMatches(host, "pixhost.to") ||
+    hib277HostMatches(host, "pixhost.cc")
+  ) {
+    /* HIB394_PIXHOST_PREVIEW_FILTER: pixhost's "/show/<id>/<name>.jpg" is an
+     * HTML viewer page (not a raw image, despite the .jpg-looking path) and
+     * "/thumbs/" + "-prew.jpg" filenames are thumbnails; only the
+     * img##.pixhost.to/images/... CDN path is the real full-size file. This
+     * was wrongly accepted as terminal by the any-host fallback below,
+     * truncating the chain onto a preview before it reached the full image. */
+    return (
+      !/\/show\//i.test(
+        value
+      ) &&
+      !/\/thumbs\//i.test(
+        value
+      ) &&
+      !/-prew\.(?:jpe?g|png|gif|webp)(?:$|[?#])/i.test(
+        value
+      )
+    );
+  }
+
+  /* HIB394_OUO_TERMINAL_ANY_HOST: the four hosts above have known thumbnail-
+   * vs-full naming conventions worth filtering, but OUO's "Get Link" can land
+   * on any image CDN the uploader picked (pixhost.to and others are common
+   * and were never in this list). Once hibV210IsDirectImage(value) is true
+   * and we are no longer on the shortener itself, accept it as terminal
+   * rather than silently stalling for an unlisted host. */
+  return !(
+    hib277HostMatches(host, "ouo.io") ||
+    hib277HostMatches(host, "ouo.press")
+  );
 }
 
 async function hibV210InspectChainTab(
@@ -2668,8 +3246,8 @@ async function hibV210InspectChainTab(
 
       return (
         h === "ouo.io" ||
-        h === "turboimagehost.com" ||
-        h.endsWith(".turboimg.net") ||
+        (h === "turboimagehost.com" || h.endsWith(".turboimagehost.com")) ||
+        (h === "turboimg.net" || h.endsWith(".turboimg.net")) ||
         h === "imagehost.website" ||
         h.endsWith(".imagehost.website") ||
         h === "orangepix.is" ||
@@ -2748,7 +3326,8 @@ async function hibV210InspectChainTab(
       score,
       source,
       width,
-      height
+      height,
+      trusted
     ) {
       const url =
         absolute(value);
@@ -2763,8 +3342,13 @@ async function hibV210InspectChainTab(
       const h =
         host(url);
 
+      /* HIB394_OUO_TRUSTED_META_IMAGE: og:image/twitter:image are curated by
+       * the page author to represent "the" image, unlike a raw <img> scan
+       * which can hit ads/logos. Accept them for any host (e.g. shotcan.com,
+       * never added to the per-host list below) rather than only the four
+       * hosts that list was originally written for. */
       let accepted =
-        false;
+        !!trusted;
 
       if (
         h.endsWith(
@@ -2826,6 +3410,40 @@ async function hibV210InspectChainTab(
           30000;
       }
 
+      /* HIB394_PIXHOST_REAL_IMAGE: pixhost's own og:image/twitter:image point
+       * at the t#.pixhost.to/thumbs/ THUMBNAIL, not the full file (unlike
+       * shotcan.com, where the trusted-meta bypass above is correct) - so
+       * the "trusted" accept above lets that thumb in as a candidate, but
+       * score it low and let the real img##.pixhost.to/images/ <img> tag
+       * (scanned below, untrusted) outscore and win the sort instead. */
+      if (
+        (
+          h === "pixhost.to" ||
+          h.endsWith(
+            ".pixhost.to"
+          ) ||
+          h === "pixhost.cc" ||
+          h.endsWith(
+            ".pixhost.cc"
+          )
+        )
+      ) {
+        if (
+          /\/thumbs\//i.test(
+            url
+          )
+        ) {
+          score -=
+            20000;
+        }
+        else {
+          accepted =
+            true;
+          score +=
+            40000;
+        }
+      }
+
       if (!accepted) {
         return;
       }
@@ -2862,7 +3480,8 @@ async function hibV210InspectChainTab(
         10000,
         "og:image",
         0,
-        0
+        0,
+        true
       );
     }
 
@@ -2877,7 +3496,8 @@ async function hibV210InspectChainTab(
         9000,
         "twitter:image",
         0,
-        0
+        0,
+        true
       );
     }
 
@@ -3034,7 +3654,10 @@ async function hibV210InspectChainTab(
           .toLowerCase();
 
       if (
-        /get\s*link|continue|proceed|skip|next|go\s*to|visit\s*link/i.test(
+        /get\s*link|continue|proceed|skip|next|go\s*to|visit\s*link|i.?m\s*a\s*human|verify/i.test(
+          /* HIB394_OUO_PRESS_HUMAN_BUTTON: ouo.io now redirects to ouo.press,
+           * which gates the link behind a one-click "I'm a human" submit
+           * button instead of the older "Get Link/Continue" wording. */
           text
         ) ||
         /btn-main|btn-main-two|get-link|continue-button/i.test(
@@ -3147,8 +3770,8 @@ async function hibV210AdvanceOuo(
         host(value);
 
       return (
-        h === "turboimagehost.com" ||
-        h.endsWith(".turboimg.net") ||
+        (h === "turboimagehost.com" || h.endsWith(".turboimagehost.com")) ||
+        (h === "turboimg.net" || h.endsWith(".turboimg.net")) ||
         h === "imagehost.website" ||
         h.endsWith(".imagehost.website") ||
         h === "orangepix.is" ||
@@ -3232,7 +3855,8 @@ async function hibV210AdvanceOuo(
 
       if (
         !(
-          /get\s*link|continue|proceed|skip|next|go\s*to|visit\s*link/i.test(
+          /* HIB394_OUO_PRESS_HUMAN_BUTTON: see matching note in hibV210InspectChainTab */
+          /get\s*link|continue|proceed|skip|next|go\s*to|visit\s*link|i.?m\s*a\s*human|verify/i.test(
             text
           ) ||
           /btn-main|btn-main-two|get-link|continue-button/i.test(
@@ -3330,14 +3954,17 @@ const HIB_IMG_LOAD_STALL_MS = 10000;
  * that error page forever. Clearing ouo.io's cookies fixes it at once. Done (a) before a resolve when there are already many, (b) when that error page is seen,
  * (c) before the one retry. Only ouo.io cookies are touched. */
 async function hibImgClearOuoCookies(onlyIfMany) {
-  try {
-    const list = await browser.cookies.getAll({ domain: "ouo.io" });
-    if (onlyIfMany && list.length < 25) return;
-    for (const c of list) {
-      try { await browser.cookies.remove({ url: (c.secure ? "https://" : "http://") + c.domain.replace(/^\./, "") + c.path, name: c.name, storeId: c.storeId }); } catch (e) {}
-    }
-    console.log("[HIB image] cleared " + list.length + " ouo.io cookies");
-  } catch (e) {}
+  /* HIB394_OUO_PRESS_COOKIES: ouo.io's gate page now runs on ouo.press; clear both domains' cookies. */
+  for (const domain of ["ouo.io", "ouo.press"]) {
+    try {
+      const list = await browser.cookies.getAll({ domain });
+      if (onlyIfMany && list.length < 25) continue;
+      for (const c of list) {
+        try { await browser.cookies.remove({ url: (c.secure ? "https://" : "http://") + c.domain.replace(/^\./, "") + c.path, name: c.name, storeId: c.storeId }); } catch (e) {}
+      }
+      console.log("[HIB image] cleared " + list.length + " " + domain + " cookies");
+    } catch (e) {}
+  }
 }
 async function hibV210ResolveChain(originalUrl) {
   hibImgTrace("RESOLVE_START", { key: originalUrl, kind: "ouo chain" });
@@ -3644,7 +4271,11 @@ async function hibV210ResolveChainOnce(
                 hibV210Host(
                   item.url
                 ) !==
-                  "ouo.io"
+                  "ouo.io" &&
+                hibV210Host(
+                  item.url
+                ) !==
+                  "ouo.press"
             );
 
           if (next) {
@@ -3690,10 +4321,18 @@ async function hibV210ResolveChainOnce(
          * At most one automatic action is attempted every 2 seconds.
          */
         if (
-          hibV210Host(
-            documentUrl
-          ) ===
-            "ouo.io" &&
+          /* HIB394_OUO_PRESS_HOST: ouo.io now redirects its gate page to the
+           * ouo.press domain; the continuation button must be driven there too. */
+          (
+            hibV210Host(
+              documentUrl
+            ) ===
+              "ouo.io" ||
+            hibV210Host(
+              documentUrl
+            ) ===
+              "ouo.press"
+          ) &&
           info.actionAvailable &&
           (
             Date.now() -
@@ -3766,8 +4405,7 @@ async function hibV210ResolveChainOnce(
 
       if (
         !surfaced &&
-        currentHost ===
-          "turboimagehost.com" &&
+        hib277HostMatches(currentHost, "turboimagehost.com") &&
         (
           Date.now() -
           lastProgressAt
@@ -5573,18 +6211,25 @@ async function hibV213InspectGenericTab(
         img.height ||
         0;
 
+      /* ImageTwist identifies the main image using class="pic".
+       * This is preferred to thumbnails, ads, and wrapper links. */
+      const hibImageTwistMainImage =
+        (location.hostname === "imagetwist.com" ||
+         location.hostname.endsWith(".imagetwist.com")) &&
+        img.matches("img.pic");
+
       addImage(
         img.currentSrc,
-        5000,
-        "img.currentSrc",
+        hibImageTwistMainImage ? 30000 : 5000,
+        hibImageTwistMainImage ? "imagetwist.main.currentSrc" : "img.currentSrc",
         width,
         height
       );
 
       addImage(
         img.src,
-        4500,
-        "img.src",
+        hibImageTwistMainImage ? 29000 : 4500,
+        hibImageTwistMainImage ? "imagetwist.main.src" : "img.src",
         width,
         height
       );
@@ -6509,7 +7154,25 @@ async function hibV213ResolveGeneric(
     );
   }
 
+  /* ImageTwist's /ID/filename.jpg URLs are HTML wrapper pages.
+   * Keep direct-image handling unchanged for every other host. */
+  const hibIsImageTwistWrapperUrl = (value) => {
+    try {
+      const u = new URL(value);
+      const host = u.hostname.toLowerCase();
+      const parts = u.pathname.split("/").filter(Boolean);
+      return (host === "imagetwist.com" || host.endsWith(".imagetwist.com")) &&
+        parts.length === 2 &&
+        (parts[1].toLowerCase().endsWith(".jpg") ||
+         parts[1].toLowerCase().endsWith(".jpeg"));
+    } catch (_) {
+      return false;
+    }
+  };
+  const hibImageTwistWrapper = hibIsImageTwistWrapperUrl(original);
+
   if (
+    !hibImageTwistWrapper &&
     hibV213DirectImage(
       original
     )
@@ -6648,7 +7311,8 @@ async function hibV213ResolveGeneric(
     while (
       /* HIB-V261-NHPLAYER-EXTENDED-READINESS */
       Date.now() - started <
-      (hibV250IsNH(original) ? hibV265NHTimeoutMs : 30000)
+      (hibV250IsNH(original) ? hibV265NHTimeoutMs :
+        /(^|\.)imagetwist\.com$/i.test(new URL(original).hostname) ? 16000 : 30000)
     ) {
       poll +=
         1;
@@ -6680,6 +7344,7 @@ async function hibV213ResolveGeneric(
           : "";
 
       if (
+        !hibIsImageTwistWrapperUrl(tabUrl) &&
         hibV213DirectImage(
           tabUrl
         )
@@ -6889,6 +7554,7 @@ async function hibV213ResolveGeneric(
         if (
           info.best &&
           info.best.url &&
+          !hibIsImageTwistWrapperUrl(info.best.url) &&
           info.best.score >=
             12000
         ) {
@@ -6978,6 +7644,17 @@ async function hibV213ResolveGeneric(
 
             return result;
           }
+
+          /* HIB394_CANDIDATE_HOLD: a strong, non-wrapper candidate was just
+           * seen but has not yet repeated (stable<2). Wait for the next poll
+           * to confirm it instead of falling through to outbound-link
+           * navigation below, which can discard this candidate for a
+           * same-page <a> wrapper around it that scores higher. */
+          await hibV213Sleep(
+            500
+          );
+
+          continue;
         }
         else {
           lastCandidateUrl =
@@ -7366,7 +8043,7 @@ async function hibImgSync() {
     try {
       hibImgRegs.set(h, await browser.contentScripts.register({
         matches: ["https://" + h + "/*", "https://www." + h + "/*", "http://" + h + "/*", "http://www." + h + "/*"],
-        js: [{ file: "hib_img_collect.js" }, { file: "hib_img_content.js" }],
+        js: [{ file: "hib_shared_image_viewer.js" }, { file: "hib_img_collect.js" }, { file: "hib_img_content.js" }],
         runAt: "document_idle"
       }));
     } catch (e) { console.warn("[HIB image] register failed", h, e); }
@@ -7380,6 +8057,13 @@ browser.storage.onChanged.addListener((ch, area) => {
   hibImgSyncTimer = setTimeout(hibImgSync, 300);
 });
 hibImgSync();
+/* 3.1.162 diagnostic read: is this host registered as an image site, and is hib_img_content.js actually injected for it - for the "Report a problem"
+ * capture (tools.js), the same question hib-rc161-injection-state answers for the video side. */
+browser.runtime.onMessage.addListener(message => {
+  if (!message || message.type !== "hib-rc162-image-injection-state") return undefined;
+  const host = hibImgNorm(message.host);
+  return Promise.resolve({ ok: true, host, imageSite: hibImgRegs.has(host) });
+});
 /* ===== IMAGE SECTION - SELF-HEAL (new in 3.0.7.33) =====
  * hib-img-ensure: asked by a page script (hib_reddit_video.js, which every Reddit page has) when the HIB image/gallery script is NOT in the page although the site is an image site
  * (the page was opened before the site was added, or before the registrations were made after an update / restart). The two image scripts are then put into that tab now, once.
@@ -7396,7 +8080,8 @@ browser.runtime.onMessage.addListener((message, sender) => {
     try {
       const have = await browser.tabs.executeScript(tab.id, { code: "typeof window.__hibImgCollect", runAt: "document_idle" });
       if (have && have[0] === "function") return { ok: true, injected: false, why: "already there" };
-      await browser.tabs.executeScript(tab.id, { file: "hib_img_collect.js", runAt: "document_idle" });
+      await browser.tabs.executeScript(tab.id, { file: "hib_shared_image_viewer.js", runAt: "document_idle" });
+       await browser.tabs.executeScript(tab.id, { file: "hib_img_collect.js", runAt: "document_idle" });
       await browser.tabs.executeScript(tab.id, { file: "hib_img_content.js", runAt: "document_idle" });
       return { ok: true, injected: true, host };
     } catch (e) { return { ok: false, why: "inject failed: " + String(e).slice(0, 120) }; }
@@ -7482,6 +8167,9 @@ browser.runtime.onMessage.addListener(message => {
 /* ===== IMAGE SECTION - DYNAMIC GALLERY SEARCH (new in 3.0.7.18) =====
  * hib-img-dynamic-gallery {url}: the linked page (same site as the asking image-site page) is opened in a background tab, so the browser renders it like
  * any page, and hib_img_collect.js is run in it until the list of pictures stops changing (about 1.8 s without change, 20 s at most). The tab is always closed.
+ * HIB 3.1.330/331: briefly making this tab active was tried (some sites serve a degraded image to an unfocused tab) but that yanked the user off whatever
+ * page they were actually on, which is too disruptive for something that can run on every single image - reverted to background. The tradeoff: a site that
+ * behaves this way may only ever get a lower-tier automatic result here, with the true original reachable by the user clicking through manually.
  * Answers {ok, urls, title}. One search at a time; an answer is kept for 5 minutes. */
 const hibImgDynCache = new Map();
 let hibImgDynChain = Promise.resolve();
@@ -7494,15 +8182,25 @@ browser.runtime.onMessage.addListener((message, sender) => {
     const key = target.origin + target.pathname + target.search;
     const hit = hibImgDynCache.get(key);
     if (hit && Date.now() - hit.t < 300000) return hit.r;
-    let tab = null, best = null, last = "", still = 0;
+    let tab = null, best = null, last = "", still = 0, probed = [];
     const t0 = Date.now();
+    /* HIB 3.1.330/331: a real test on sankakucomplex.com showed the exact same image URL return a
+     * tiny (392x150) placeholder here but the genuine full-size file when the user opened it
+     * themselves - looked consistent with a site serving degraded content to a tab that is open
+     * but not visible/focused. 3.1.330 briefly made this tab active to test that theory, but that
+     * yanked the user out of whatever page they were actually on, which is too disruptive in
+     * practice (video's hibRc108PermissionFlow is a rare, explicit, one-time action; this dynamic
+     * search can run on every single image). Reverted to active:false - the tradeoff is accepted:
+     * the automatic result may stay at a lower tier on sites that behave this way, with the true
+     * original reachable by the user clicking through manually. */
     try {
       tab = await browser.tabs.create({ url: target.href, active: false });
       while (Date.now() - t0 < 20000) {
         await new Promise(r => setTimeout(r, 600));
         let res = null;
         try {
-          await browser.tabs.executeScript(tab.id, { file: "hib_img_collect.js", runAt: "document_idle" });
+          await browser.tabs.executeScript(tab.id, { file: "hib_shared_image_viewer.js", runAt: "document_idle" });
+       await browser.tabs.executeScript(tab.id, { file: "hib_img_collect.js", runAt: "document_idle" });
           const out = await browser.tabs.executeScript(tab.id, { code: "window.__hibImgCollect && window.__hibImgCollect()", runAt: "document_idle" });
           res = out && out[0];
         } catch (e) { res = null; }                                  /* tab still loading / not scriptable yet */
@@ -7512,12 +8210,38 @@ browser.runtime.onMessage.addListener((message, sender) => {
         best = res;
         if (res.urls.length && still >= 3 && res.ready === "complete") break;
       }
+      /* HIB 3.1.334: the actual 392x150-placeholder bug was not tab visibility at all - it was that this
+       * handler used to hand the raw URL list back and let card_still_popup.js probe each one with its
+       * own Image() from the GRID page, long after this tab was already closed. A real Sankaku capture
+       * showed the exact same URL load full-size for the user (clicked from the post page itself) but
+       * placeholder-size here - the difference is WHICH document issues the image request (Referer /
+       * session context tied to the page that actually offered the link), not whether the tab is focused.
+       * Fix: probe candidates from INSIDE this tab, on its own document, before it closes - matching
+       * the context the link actually works in. */
+      if (tab && best && Array.isArray(best.urls) && best.urls.length) {
+        try {
+          const probeCode = `(() => {
+            const urls = ${JSON.stringify(best.urls.slice(0, 10))};
+            const probeOne = url => new Promise(resolve => {
+              const img = new Image();
+              let done = false;
+              const finish = ok => { if (done) return; done = true; clearTimeout(timer); img.onload = img.onerror = null; resolve(ok ? { url, width: img.naturalWidth, height: img.naturalHeight } : null); };
+              const timer = setTimeout(() => finish(false), 8000);
+              img.onload = () => finish(true); img.onerror = () => finish(false); img.src = url;
+              if (img.complete && img.naturalWidth) finish(true);
+            });
+            return Promise.all(urls.map(probeOne));
+          })()`;
+          const out = await browser.tabs.executeScript(tab.id, { code: probeCode, runAt: "document_idle" });
+          probed = (out && out[0] || []).filter(Boolean);
+        } catch (e) { probed = []; }
+      }
     } catch (e) {
       console.warn("[HIB image] dynamic gallery search failed:", e);
     } finally {
       if (tab) browser.tabs.remove(tab.id).catch(() => {});
     }
-    const r = best && best.urls.length ? { ok: true, urls: best.urls.slice(0, 300), title: best.title || "" } : { ok: false, error: "no pictures" };
+    const r = best && best.urls.length ? { ok: true, urls: best.urls.slice(0, 300), title: best.title || "", probed } : { ok: false, error: "no pictures" };
     if (r.ok) hibImgDynCache.set(key, { t: Date.now(), r });
     console.log("[HIB image] dynamic gallery search:", key, r.ok ? r.urls.length + " pictures" : r.error, Math.round((Date.now() - t0) / 100) / 10 + " s");
     return r;
@@ -7526,6 +8250,8 @@ browser.runtime.onMessage.addListener((message, sender) => {
   hibImgDynChain = p.catch(() => {});
   return p;
 });
+/* Legacy single-image tab opener removed.
+ * Single-image fallback remains in the current page. */
 browser.runtime.onMessage.addListener(message => {
   if (!message || message.type !== "hib-img-probe-site") return undefined;
   return (async () => {
@@ -7545,3 +8271,557 @@ browser.runtime.onMessage.addListener(message => {
 });
 })();
 /* ===== END IMAGE SECTION - hib_img_background.js ===== */
+
+/* HIB 3.1.322: unused standalone gallery popout removed. All active HIB image paths use hib_shared_image_viewer.js. */
+
+/* HIB 3.1.287 — Getchu scans follow the DLsite image-ready lifecycle.
+ * Probe the sample DOM while it is loading, scroll to activate lazy image
+ * loading, finish as soon as the sample images have settled, and close ALL
+ * tabs opened by this Getchu job (including proxy/container replacements).
+ * DLsite's independent two-worker scheduler is unchanged. */
+(() => {
+  const jobs = new Map();
+  const queue = [];
+  let running = false;
+  const pause = ms => new Promise(resolve => setTimeout(resolve,ms));
+  const bounded = (task,ms,operation) => new Promise((resolve,reject) => {
+    const timer = setTimeout(() => reject(new Error('Getchu '+operation+' timeout')),ms);
+    Promise.resolve(task).then(
+      value => { clearTimeout(timer); resolve(value); },
+      error => { clearTimeout(timer); reject(error); }
+    );
+  });
+  const isHost = host => host === 'getchu.com' || host.endsWith('.getchu.com');
+  function normalize(value) {
+    try {
+      const u = new URL(value);
+      if (u.protocol !== 'https:' || !isHost(u.hostname.toLowerCase())) return null;
+      // HIB373_GETCHU_SOFT_PHTML: see hib_img_content.js - the main
+      // product page is /soft.phtml?id=, not just the sample sub-page.
+      let id = (u.pathname.match(/^\/item\/(\d+)\/?$/) || [])[1];
+      if (!id && (u.pathname === '/soft_sampleimage.phtml' || u.pathname === '/soft.phtml'))
+        id = u.searchParams.get('id');
+      if (!id || !/^\d{3,12}$/.test(id)) return null;
+      return {id, url:'https://www.getchu.com/soft_sampleimage.phtml?id='+id};
+    } catch (_) {return null;}
+  }
+  function allowed(value,id) {
+    try {
+      const u=new URL(value);
+      return u.protocol==='https:' && isHost(u.hostname.toLowerCase()) &&
+        new RegExp('^/brandnew/'+id+'/c'+id+'sample([0-9]+)\\.(?:jpe?g|png|webp)$','i').test(u.pathname);
+    } catch (_) {return false;}
+  }
+  // HIB 3.1.290: USR1 Dynamic-style scoped image traversal.
+  // Count ALL matching product sample IMG elements before testing whether
+  // they are decoded. Do not discard lazy/unloaded images based on a zero
+  // naturalWidth or a temporarily small layout rectangle.
+  // Force only product samples eager; visit each pending sample row, then
+  // sweep the page bottom once all samples have decoded. Page ads, headers,
+  // logos, packages and unrelated images never affect completion.
+  function probe(id) {
+    return `(() => {
+      const id=${JSON.stringify(id)};
+      const isHost=h=>h==='getchu.com'||h.endsWith('.getchu.com');
+      const pattern=new RegExp('^/brandnew/'+id+'/c'+id+'sample([0-9]+)\\.(?:jpe?g|png|webp)$','i');
+      const seen=new Map();
+      for(const img of document.querySelectorAll('img')){
+        const raw=img.currentSrc||img.getAttribute('data-src')||
+          img.getAttribute('data-original')||img.src;
+        if(!raw)continue;
+        try{
+          const u=new URL(raw,location.href),m=pattern.exec(u.pathname);
+          if(!m||u.protocol!=='https:'||!isHost(u.hostname.toLowerCase()))continue;
+          const number=Number(m[1]);
+          if(!Number.isSafeInteger(number))continue;
+          const w=img.naturalWidth||0,h=img.naturalHeight||0;
+          const loaded=img.complete&&w>=400&&h>=300;
+          const candidate={url:u.href,number,loaded,w,h,img};
+          const old=seen.get(number);
+          if(!old||(!old.loaded&&loaded))seen.set(number,candidate);
+          // Lazy sample images are deliberately triggered, not counted as
+          // ready until actual decoded dimensions become available.
+          if(img.loading==='lazy')img.loading='eager';
+        }catch(_){}
+      }
+      const ordered=[...seen.values()].sort((a,b)=>a.number-b.number);
+      const notReady=ordered.find(e=>!e.loaded);
+      if(notReady){
+        notReady.img.scrollIntoView({block:'center',inline:'nearest'});
+        window.dispatchEvent(new Event('scroll'));
+      }else if(ordered.length){
+        // Equivalent to USR1's last downward coverage pass: ensure images
+        // inserted near the bottom are discovered before a stable result.
+        const bottom=Math.max(document.documentElement.scrollHeight||0,
+          document.body?.scrollHeight||0);
+        window.scrollTo(0,bottom);
+        window.dispatchEvent(new Event('scroll'));
+      }else if(document.readyState!=='loading'){
+        window.scrollTo(0,Math.max(document.documentElement.scrollHeight||0,
+          document.body?.scrollHeight||0));
+      }
+      const gated=/attestation|age.?check|age.?verify/i.test(location.pathname)||
+        (/年齢認証|18歳以上/.test(document.body?.innerText||'')&&!ordered.length);
+      // HIB378_GETCHU_NO_SAMPLES: some products never carry numbered
+      // csampleN images at all (voice/novelty-only listings etc.) - only
+      // the package cover. Capture it so a fully-loaded, sample-less page
+      // can fall back to it instead of running to the 35s timeout with
+      // nothing to show.
+      let packageUrl=null;
+      for(const img of document.querySelectorAll('img')){
+        const raw=img.currentSrc||img.getAttribute('data-src')||
+          img.getAttribute('data-original')||img.src;
+        if(!raw)continue;
+        try{
+          const u=new URL(raw,location.href);
+          if(u.protocol==='https:'&&isHost(u.hostname.toLowerCase())&&
+             new RegExp('^/brandnew/'+id+'/rc'+id+'package\\.(?:jpe?g|png|webp)$','i').test(u.pathname)){
+            packageUrl=u.href;break;
+          }
+        }catch(_){}
+      }
+      // HIB372_GETCHU_VIDEO: scan whatever the page actually serves (any
+      // <video>/<source> element), not a hardcoded product id or host -
+      // the old code faked a video only for one specific test item.
+      let video=null;
+      for(const v of document.querySelectorAll('video')){
+        const srcs=[v.currentSrc,v.getAttribute('src'),
+          ...[...v.querySelectorAll('source')].map(s=>s.currentSrc||s.getAttribute('src'))]
+          .filter(Boolean);
+        for(const raw of srcs){
+          try{
+            const u=new URL(raw,location.href);
+            if(u.protocol==='https:'&&/\.mp4$/i.test(u.pathname)){video=u.href;break;}
+          }catch(_){}
+        }
+        if(video)break;
+      }
+      return JSON.stringify({page:location.href,state:document.readyState,gated,
+        urls:ordered.map(e=>e.url),ready:ordered.filter(e=>e.loaded).length,
+        total:ordered.length,dimensions:ordered.map(e=>[e.number,e.w,e.h,e.loaded]),video,
+        package:packageUrl});
+    })()`;
+  }
+  // HIB 3.1.291: Track the *job*, not just the first tab ID. Container/proxy
+  // extensions may remove the first tab and open the same sample in another.
+  // The message to Sukebei stays pending until scan AND cleanup are complete.
+  const activeJobs = new Map();
+  globalThis.hib291GetchuState = () => [...activeJobs.values()].map(j => ({
+    itemId:j.itemId,phase:j.phase,ownedTabs:[...j.owned],currentTab:j.current,
+    openedAt:j.openedAt,detected:j.detected,loaded:j.loaded,
+    lastPage:j.lastPage,lastError:j.lastError
+  }));
+  async function run(target) {
+    const snapshot=await bounded(browser.tabs.query({}),2500,'initial tabs.query');
+    const existing=new Set(snapshot.map(t=>t.id));
+    const owned=new Set();
+    const job={itemId:target.id,phase:'creating',owned,current:null,
+      openedAt:Date.now(),detected:0,loaded:0,lastPage:'',lastError:''};
+    activeJobs.set(target.id,job);
+    let tabId=null,best=[],lastSignature='',stable=0,lastReport='',lastError='',zeroStable=0;
+    let firstMissingAt=0;
+    const deadline=Date.now()+35000;
+    function sameTarget(url) {
+      const parsed=normalize(url||'');
+      if(parsed?.id===target.id)return true;
+      try {
+        const u=new URL(url||'');
+        if(!isHost(u.hostname.toLowerCase()))return false;
+        if(u.pathname!=='/php/attestation.html')return false;
+        return decodeURIComponent(u.searchParams.get('aurl')||'').includes('id='+target.id);
+      }catch(_){return false;}
+    }
+    function observe(tab) {
+      if(!tab||!Number.isInteger(tab.id)||existing.has(tab.id))return;
+      if(sameTarget(tab.url||tab.pendingUrl||'')) {
+        if(!owned.has(tab.id))console.info('[HIB Getchu] TRACK',target.id,tab.id,tab.url||tab.pendingUrl||'');
+        owned.add(tab.id);
+      }
+    }
+    // Observe replacements as they are created, rather than relying on a
+    // single tabs.query snapshot after the original tab has disappeared.
+    const onCreated=tab=>observe(tab);
+    const onUpdated=(id,change,tab)=>observe(tab||{id,url:change.url});
+    browser.tabs.onCreated.addListener(onCreated);
+    browser.tabs.onUpdated.addListener(onUpdated);
+    async function locate() {
+      let current=null;
+      if(Number.isInteger(tabId)){
+        try {current=await bounded(browser.tabs.get(tabId),1200,'tabs.get');}
+        catch (_) {}
+      }
+      if(current && sameTarget(current.url||current.pendingUrl||''))return current;
+      const all=await bounded(browser.tabs.query({}),2500,'replacement tabs.query');
+      all.forEach(observe);
+      // Only a newly created, exact-product tab is adoptable. Never hijack
+      // a preexisting Getchu tab or an unrelated browsing session.
+      const replacement=all.find(t=>owned.has(t.id)&&sameTarget(t.url||t.pendingUrl||''));
+      if(replacement){
+        if(tabId!==replacement.id) console.info('[HIB Getchu] ADOPTED',target.id,replacement.id);
+        tabId=replacement.id;
+        job.current=tabId;
+        return replacement;
+      }
+      return null;
+    }
+    try {
+      const created=await bounded(browser.tabs.create({url:target.url,active:false}),5500,'tabs.create');
+      if(!Number.isInteger(created?.id))throw new Error('Getchu tab was not created');
+      tabId=created.id;job.current=tabId;owned.add(tabId);
+      console.info('[HIB Getchu] OPEN',target.id,tabId);
+      job.phase='waiting-for-samples';
+      while(Date.now()<deadline){
+        const tab=await locate();
+        if(!tab){
+          if(!firstMissingAt)firstMissingAt=Date.now();
+          job.phase='awaiting-replacement';
+          if(Date.now()-firstMissingAt>6500)
+            throw new Error('Getchu tab disappeared and no matching replacement appeared');
+          await pause(300);
+          continue;
+        }
+        firstMissingAt=0;
+        job.phase='scanning';
+        const current=tab.url||tab.pendingUrl||'';
+        job.lastPage=current;
+        if(/\/php\/attestation\.html/i.test(current))
+          throw new Error('Getchu age verification required');
+        if(current.startsWith('https://')&&isHost((new URL(current)).hostname.toLowerCase())){
+          try {
+            const output=await bounded(browser.tabs.executeScript(tab.id,{code:probe(target.id)}),3500,'image probe');
+            const info=JSON.parse(output?.[0]||'null');
+            if(info?.gated)throw new Error('Getchu age verification required');
+            const found=[...new Set((info?.urls||[]).filter(url=>allowed(url,target.id)))];
+            const signature=found.join('\n');
+            best=found.length?found:best;
+            stable=(found.length>0&&signature===lastSignature)?stable+1:(found.length?1:0);
+            lastSignature=signature;
+            job.detected=info?.total||0;job.loaded=info?.ready||0;
+            const report=JSON.stringify({tab:tab.id,page:info?.page,loaded:info?.ready,
+              total:info?.total,valid:found.length,state:info?.state,stable,
+              dimensions:info?.dimensions});
+            if(report!==lastReport){console.info('[HIB Getchu] IMAGES',target.id,report);lastReport=report;}
+            if(found.length>0&&info?.total===found.length&&
+               info.ready===info.total&&stable>=3){
+              console.info('[HIB Getchu] READY',target.id,found.length,'loaded='+info.ready,
+                'video='+(info?.video?'yes':'no'));
+              job.phase='ready-cleaning';
+              return {ok:true,itemId:target.id,pageUrl:target.url,
+                mainUrl:found[0],galleryUrls:found,video:info?.video||null};
+            }
+            // HIB378_GETCHU_NO_SAMPLES: info.total counts csampleN <img>
+            // elements regardless of load state, so total===0 on a fully
+            // loaded page means this product genuinely has none - it will
+            // never reach the found.length>0 branch above. Fall back to the
+            // package cover (also validated by the probe script's own
+            // regex) once that reads stable, rather than running out the
+            // clock with nothing to show.
+            if(found.length===0&&!info?.total&&info?.state==='complete'&&info?.package){
+              zeroStable++;
+              if(zeroStable>=3){
+                console.info('[HIB Getchu] READY',target.id,'0 samples; package cover',
+                  'video='+(info?.video?'yes':'no'));
+                job.phase='ready-cleaning';
+                return {ok:true,itemId:target.id,pageUrl:target.url,
+                  mainUrl:info.package,galleryUrls:[info.package],video:info?.video||null};
+              }
+            } else {
+              zeroStable=0;
+            }
+          }catch(error){
+            if(/age verification/i.test(String(error)))throw error;
+            const detail=String(error);
+            job.lastError=detail;
+            if(detail!==lastError){console.warn('[HIB Getchu] PROBE_WAIT',target.id,detail);lastError=detail;}
+          }
+        }
+        await pause(350);
+      }
+      throw new Error('Getchu sample-image timeout; extracted='+best.length+' last='+lastReport);
+    }finally{
+      job.phase='cleaning';
+      // Re-sweep after closing: an add-on may replace an owned tab during
+      // navigation or removal. Never close tabs that predated this job.
+      for(let pass=0;pass<3;pass++){
+        try {
+          const all=await bounded(browser.tabs.query({}),2200,'cleanup tabs.query');
+          all.forEach(observe);
+          const remaining=all.filter(tab=>owned.has(tab.id));
+          if(!remaining.length)break;
+          for(const tab of remaining){
+            try {await bounded(browser.tabs.remove(tab.id),2200,'tabs.remove');}
+            catch(error){console.warn('[HIB Getchu] REMOVE_ERROR',target.id,tab.id,String(error));}
+          }
+          await pause(250);
+        }catch(error){console.warn('[HIB Getchu] CLEANUP_ERROR',target.id,String(error));}
+      }
+      try {
+        const final=await bounded(browser.tabs.query({}),2200,'verify cleanup');
+        const remains=final.filter(tab=>owned.has(tab.id));
+        if(remains.length)console.warn('[HIB Getchu] TAB_REMAINS',target.id,remains.map(t=>t.id));
+        else console.info('[HIB Getchu] CLOSED',target.id,[...owned]);
+      }catch(error){console.warn('[HIB Getchu] CLEANUP_VERIFY_ERROR',target.id,String(error));}
+      browser.tabs.onCreated.removeListener(onCreated);
+      browser.tabs.onUpdated.removeListener(onUpdated);
+      job.phase='complete';
+      activeJobs.delete(target.id);
+    }
+  }
+  function dispatch(){
+    if(running||!queue.length)return;
+    running=true;
+    const {target,resolve}=queue.shift();
+    void (async()=>{
+      try{resolve(await run(target));}
+      catch(error){console.warn('[HIB Getchu] FAILED',target.id,String(error));resolve({ok:false,error:String(error)});}
+      finally{jobs.delete(target.id);running=false;dispatch();}
+    })();
+  }
+  browser.runtime.onMessage.addListener(message=>{
+    if(!message||message.type!=='hib-v283-resolve-getchu')return undefined;
+    const target=normalize(message.pageUrl);
+    if(!target)return Promise.resolve({ok:false,error:'Invalid Getchu product/sample URL'});
+    if(jobs.has(target.id))return jobs.get(target.id);
+    const job=new Promise(resolve=>{queue.push({target,resolve});dispatch();});
+    jobs.set(target.id,job);
+    return job;
+  });
+})();
+
+/* HIB 3.1.286 — Getchu sample images are served through normal browser tabs,
+ * but rendering them inside a different source page can be hotlink-restricted.
+ * Use the sample gallery as Referer ONLY for Getchu sample JPEG/PNG/WEBP
+ * image requests initiated outside Getchu (e.g. Sukebei).  No other hosts,
+ * media, navigation or cookies are modified. */
+(() => {
+  const isGetchu = h => h === 'getchu.com' || h.endsWith('.getchu.com');
+  const samplePath = /^\/brandnew\/(\d{3,12})\/c\1sample\d+\.(?:jpe?g|png|webp)$/i;
+  browser.webRequest.onBeforeSendHeaders.addListener(details => {
+    try {
+      const url = new URL(details.url);
+      if (url.protocol !== 'https:' || !isGetchu(url.hostname.toLowerCase())) return {};
+      const match = samplePath.exec(url.pathname);
+      if (!match) return {};
+      const source = details.originUrl || details.documentUrl || '';
+      let initiator;
+      try { initiator = new URL(source); } catch (_) { return {}; }
+      if (!/^https?:$/.test(initiator.protocol) || isGetchu(initiator.hostname.toLowerCase())) return {};
+      const headers = (details.requestHeaders || []).slice();
+      const referer = 'https://www.getchu.com/soft_sampleimage.phtml?id=' + match[1];
+      const found = headers.find(h => h.name.toLowerCase() === 'referer');
+      if (found) found.value = referer;
+      else headers.push({name:'Referer',value:referer});
+      return {requestHeaders:headers};
+    } catch (_) { return {}; }
+  }, {urls:['https://*.getchu.com/brandnew/*'], types:['image']}, ['blocking','requestHeaders']);
+})();
+
+/* HIB 3.1.336: Browser-managed CacheStorage for temporary resolved media
+ * references. Media bytes remain in Firefox's normal HTTP cache.
+ * No media metadata is stored in browser.storage.local.
+ * Entries expire after 3 hours (HIB353_SHORTER_TRUST); maximum 1500 entries.
+ * The existing hib292-media-get/put/batch message API is preserved. */
+(() => {
+  const CACHE_NAME = 'hib-media-references-v1';
+  const KEY_ROOT = 'https://example.com/__hib_media_references_v1__/';
+  const MAX_ENTRIES = 1500;
+  const TTL_MS = 3 * 60 * 60 * 1000;
+  const fallback = new Map();
+  let queue = Promise.resolve();
+
+  const supported = key => typeof key === 'string' && key.length < 4096 &&
+    /^(?:dlsite:|imagetwist:|getchu:|imgpv:|xxpics:)/.test(key);
+
+  const acceptable = value => {
+    if (typeof value === 'string') return value.length <= 4096;
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    return Array.isArray(value.galleryUrls) && value.galleryUrls.length <= 300 &&
+      value.galleryUrls.every(x => typeof x === 'string' && x.length <= 4096);
+  };
+
+  const enqueue = action => {
+    const result = queue.then(action, action);
+    queue = result.then(() => undefined, () => undefined);
+    return result;
+  };
+
+  const address = async key => {
+    const bytes = new TextEncoder().encode(key);
+    const digest = await crypto.subtle.digest('SHA-256', bytes);
+    const hex = Array.from(new Uint8Array(digest), b =>
+      b.toString(16).padStart(2, '0')).join('');
+    return KEY_ROOT + hex;
+  };
+
+  const fallbackPut = (key, value) => {
+    fallback.delete(key);
+    fallback.set(key, { savedAt: Date.now(), value });
+    while (fallback.size > MAX_ENTRIES)
+      fallback.delete(fallback.keys().next().value);
+  };
+
+  const fallbackGet = key => {
+    const item = fallback.get(key);
+    if (!item) return null;
+    if (expired(item) || !acceptable(item.value)) {
+      fallback.delete(key);
+      return null;
+    }
+    return item.value;
+  };
+
+  const expired = item => !item ||
+    typeof item.savedAt !== 'number' ||
+    !Number.isFinite(item.savedAt) ||
+    item.savedAt > Date.now() ||
+    Date.now() - item.savedAt >= TTL_MS;
+
+  const read = async (cache, key) => {
+    const url = await address(key);
+    const response = await cache.match(url);
+    if (!response) return null;
+    try {
+      const item = await response.json();
+      if (expired(item) || !acceptable(item.value)) {
+        await cache.delete(url);
+        return null;
+      }
+      return item.value;
+    } catch (_) {
+      await cache.delete(url);
+      return null;
+    }
+  };
+
+  const prune = async cache => {
+    const requests = await cache.keys();
+    const survivors = [];
+
+    for (const request of requests) {
+      try {
+        const response = await cache.match(request);
+        const item = response ? await response.json() : null;
+        if (expired(item) || !acceptable(item.value)) {
+          await cache.delete(request);
+        } else {
+          survivors.push({ request, savedAt: item.savedAt });
+        }
+      } catch (_) {
+        await cache.delete(request);
+      }
+    }
+
+    if (survivors.length > MAX_ENTRIES) {
+      survivors.sort((a, b) => a.savedAt - b.savedAt);
+      for (const item of survivors.slice(0, survivors.length - MAX_ENTRIES))
+        await cache.delete(item.request);
+    }
+  };
+
+  const handle = async message => {
+    const type = message.type;
+
+    if (type === 'hib292-media-batch') {
+      const keys = Array.isArray(message.keys) ? message.keys.slice(0, 500) : [];
+      const result = {};
+      try {
+        const cache = await caches.open(CACHE_NAME);
+        for (const key of keys) {
+          if (!supported(key)) continue;
+          const value = await read(cache, key);
+          if (value !== null) result[key] = value;
+        }
+      } catch (error) {
+        console.warn('[HIB media cache] Batch CacheStorage fallback:', error);
+        for (const key of keys)
+          if (supported(key)) {
+            const value = fallbackGet(key);
+            if (value !== null) result[key] = value;
+          }
+      }
+      return result;
+    }
+
+    if (!supported(message.key))
+      return type === 'hib292-media-put' ? false : null;
+
+    if (type === 'hib292-media-get') {
+      try {
+        const cache = await caches.open(CACHE_NAME);
+        const value = await read(cache, message.key);
+        return value !== null ? value : fallbackGet(message.key);
+      } catch (error) {
+        console.warn('[HIB media cache] Read CacheStorage fallback:', error);
+        return fallbackGet(message.key);
+      }
+    }
+
+    if (!acceptable(message.value)) return false;
+
+    try {
+      const cache = await caches.open(CACHE_NAME);
+      await cache.put(
+        await address(message.key),
+        new Response(JSON.stringify({
+          savedAt: Date.now(),
+          value: message.value
+        }), {
+          headers: { 'Content-Type': 'application/json' }
+        })
+      );
+      fallback.delete(message.key);
+      await prune(cache);
+      return true;
+    } catch (error) {
+      console.warn('[HIB media cache] Persistent write unavailable; using session fallback:', error);
+      fallbackPut(message.key, message.value);
+      return true;
+    }
+  };
+
+  browser.runtime.onMessage.addListener(message => {
+    if (!message || !/^hib292-media-(?:get|put|batch)$/.test(message.type))
+      return undefined;
+    return enqueue(() => handle(message));
+  });
+
+  // HIB349_CLEAR_ALL: this CacheStorage is where a product's resolved gallery
+  // (including a once-missing DLsite video) is remembered for up to 24h, and
+  // it persists across background-script restarts - the toolbar "Clear HIB
+  // video cache" button needs to drop it too, or a stale no-video entry would
+  // keep winning until its own TTL expired.
+  const clearMediaReferenceCache = () => enqueue(async () => {
+    fallback.clear();
+    try { await caches.delete(CACHE_NAME); } catch (_) {}
+    return undefined;
+  });
+
+  browser.runtime.onMessage.addListener(message => {
+    if (message?.type !== 'hib-rc346-clear-cache') return undefined;
+    return clearMediaReferenceCache();
+  });
+
+  // HIB351_HISTORY_CLEAR: same reasoning as background.js's hook - this store
+  // is extension-private CacheStorage, invisible to Firefox's own "clear
+  // cache"/"clear cookies and site data" controls, so ride "Clear Recent
+  // History" (the one user-initiated clear Firefox actually tells an
+  // extension about) to drop it too.
+  // HIB352_PARTIAL_HISTORY: a time-ranged clear ("Last hour", etc.) fires
+  // this event with allHistory:false, not just a full "Everything" clear -
+  // react to every call, not only the rare all-history case.
+  if (browser.history?.onVisitRemoved) {
+    browser.history.onVisitRemoved.addListener(() => {
+      clearMediaReferenceCache().catch(() => {});
+    });
+  }
+
+  enqueue(async () => {
+    try {
+      await prune(await caches.open(CACHE_NAME));
+    } catch (error) {
+      console.warn('[HIB media cache] Startup cleanup unavailable:', error);
+    }
+  });
+
+  console.info('[HIB media cache] CacheStorage resolver lookup ready; 3h TTL, 1500-entry limit; no storage.local media metadata');
+})();

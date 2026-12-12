@@ -1,6 +1,6 @@
 "use strict";
 /* RC462: why status marks appeared / disappeared (RC386_TAG_* events from the hover player), added to every captured report */
-async function hibMarkTrace(){try{const r=await browser.runtime.sendMessage({type:'hib-rc360-get',tabId:0});return (r&&r.trace386||[]).filter(x=>/TAG_|OPEN_/.test(x.e)).slice(-220);}catch(_){return [];}}
+async function hibMarkTrace(tabId){try{const r=await browser.runtime.sendMessage({type:'hib-rc360-get',tabId});return (r&&r.trace386||[]).filter(x=>/TAG_|OPEN_/.test(x.e)).slice(-220);}catch(_){return [];}}
 /* ===== START SECTION 2 — CARD INVENTORY MONITOR / TELEMETRY ===== */
 
 /* RC153 / ACTIVATION_MONITOR — persistent readable diagnostics.
@@ -11,7 +11,10 @@ async function hibMarkTrace(){try{const r=await browser.runtime.sendMessage({typ
  const $=id=>document.getElementById(id);let tabId=Number(new URLSearchParams(location.search).get('tabId'))||0;let records=[],latest=null,lastSignature=null,lastSerial=-1,milestones=[],activeHost='',milestoneState=new Map(),lastSectionSignature='';
  let refreshing=false,refreshQueued=false,lastResetSeen='';const rendered=new Map();
  const activeKey="hibRc224ActiveDiagnosticTab";
- async function syncTarget(){const value=(await browser.storage.local.get(activeKey))[activeKey];if(!Number.isInteger(value)||value<=0||value===tabId)return;tabId=value;lastSignature=null;lastSerial=-1;lastSectionSignature="";milestoneState.clear();records=[];milestones=[];render("events","");render("milestones","");render("quality","[]");render("selected","No card selected yet");}
+  /* UNIFIED_CARD_MEDIA_MONITOR_RC: developer-only event display. */
+  const seenMediaEvents=new Set();
+
+ async function syncTarget(){const value=(await browser.storage.local.get(activeKey))[activeKey];if(!Number.isInteger(value)||value<=0||value===tabId)return;tabId=value;lastSignature=null;lastSerial=-1;lastSectionSignature="";seenMediaEvents.clear();milestoneState.clear();records=[];milestones=[];render("events","");render("milestones","");render("quality","[]");render("selected","No card selected yet");}
 
  const render=(id,value)=>{const str=String(value??'');if(rendered.get(id)===str)return;rendered.set(id,str);$(id).textContent=str;};
  const milestone=(v,key=v)=>{if(milestoneState.get(key)===v)return;milestoneState.set(key,v);milestones.push({at:new Date().toISOString(),text:v});if(milestones.length>80)milestones.shift();render('milestones',milestones.map(x=>x.text).join('\n'));};
@@ -41,6 +44,60 @@ async function hibMarkTrace(){try{const r=await browser.runtime.sendMessage({typ
  if(cards?.enabled)milestone('Stage: Cards counted and tallied — '+(cards.total??0)+' total','card-count');
  render('quality',JSON.stringify((cards?.imageQualityTraces||[]).slice(-24),null,2));
  render('selected',cards?.lastSelected?`${cards.lastSelected.type}\n${cards.lastSelected.reason||''}\n${cards.lastSelected.url}`:'No card selected yet');
+  /* UNIFIED_CARD_MEDIA_MONITOR_RC
+   * Display bounded VIDEO / IMAGE / GALLERY events in the existing
+   * developer window. This does not affect media handlers. */
+  try {
+   const diagnostic=await browser.runtime.sendMessage({
+    type:'hib-rc360-get',tabId
+   });
+   const events=(diagnostic?.records||[]).filter(x=>{
+    const event=String(x.event||'');
+    return /^(?:RC386_|RC411_|RC268|RC279|RC280|RC285|RC297|RC346|HIB_)/.test(event)
+      && event!=='RC411_MOVE';
+   }).slice(-60);
+
+   const safeDetail=value=>String(value||'')
+    .replace(/https?:\/\/[^\s"'<>]+/g,url=>{
+     try {
+      const u=new URL(url);
+      return u.origin+u.pathname;
+     } catch (_) {
+      return '[media-address]';
+     }
+    })
+    .replace(/\bfy=[^\s"&,}]+/g,'fy=[redacted]')
+    .slice(0,380);
+
+   for(const event of events){
+    const identity=[
+     event.time,event.frameId,event.event,event.detail
+    ].join('|');
+
+    if(seenMediaEvents.has(identity))continue;
+    seenMediaEvents.add(identity);
+
+    const kind=/^RC386_IMG_GALLERY_/.test(event.event)?'GALLERY':
+     /^RC386_IMG_/.test(event.event)?'IMAGE':
+     /^RC411_/.test(event.event)?'POINTER':'VIDEO';
+
+    add(kind+' '+event.event,{
+     frame:event.frameId,
+     detail:safeDetail(event.detail)
+    });
+   }
+
+   if(seenMediaEvents.size>900){
+    const recent=[...seenMediaEvents].slice(-450);
+    seenMediaEvents.clear();
+    for(const key of recent)seenMediaEvents.add(key);
+   }
+  } catch(error) {
+   milestone(
+    'Unified media events unavailable: '+String(error).slice(0,100),
+    'unified-media-error'
+   );
+  }
  render('status',`HIB registered: ${yes(gate.registered)}\nVideo enabled in registered HIB: ${yes(gate.permanentVideo)}\nScan for video (TEST): ${yes(gate.override)}\nEFFECTIVE VIDEO ENABLED: ${yes(gate.effectiveVideoEnabled)}\nContent probe loaded: ${yes(probe?.alive===true)}\nActivation source: ${gate.activationSource}\nCard scan: ${cards?.enabled?'ENABLED':cards?'DISABLED':'N/A'}\nLanding detection: N/A\nVideo detection: N/A`);
  // Optional diagnostic section breakdown. Does not influence card counts.
  try {const info=await browser.tabs.sendMessage(tabId,{type:'hib-rc160-capture-info'});
@@ -98,7 +155,7 @@ async function hibMarkTrace(){try{const r=await browser.runtime.sendMessage({typ
   }catch(e){partialReason=partialReason||String(e);add('CAPTURE_ERROR',partialReason);}
   finally{if(original){try{await browser.tabs.sendMessage(tabId,{type:'hib-rc160-restore-scroll',...original});}catch(e){add('SCROLL_RESTORE_ERROR',String(e));}}
    button.disabled=false;button.textContent='Capture report (HTML)';}
-  const payload={version:'RC160',captured:new Date().toISOString(),latest,events:records,markTrace:await hibMarkTrace(),diagnostics,stitchedCSSHeight,tiles:captured,partial:!!partialReason,reason:partialReason};
+  const payload={version:'RC160',captured:new Date().toISOString(),latest,events:records,markTrace:await hibMarkTrace(tabId),diagnostics,stitchedCSSHeight,tiles:captured,partial:!!partialReason,reason:partialReason};
   const safe=JSON.stringify(payload,null,2).replaceAll('<','\\u003c');
   const overlayJSON=JSON.stringify(diagnostics?.cards||[]).replaceAll('<','\\u003c');
   const reportStem='HIB_RC200_Full_Page_'+new Date().toISOString().replace(/[:.]/g,'-');
@@ -112,7 +169,7 @@ async function hibMarkTrace(){try{const r=await browser.runtime.sendMessage({typ
   add('REPORT_CAPTURED',{tiles:captured,partial:!!partialReason,reason:partialReason,imageSeparate:!!reportImage,html:reportStem+'.html',png:imageName});
  };
  $('refresh').onclick=refresh;$('clear').onclick=async()=>{records=[];milestones=[];milestoneState.clear();lastSerial=-1;$('events').textContent='';$('milestones').textContent='';try{await browser.tabs.sendMessage(tabId,{type:'hib-rc155-clear-card-events'});}catch(_){};await refresh();};
- $('copy').onclick=async()=>{const report=JSON.stringify({version:'RC160',captured:new Date().toISOString(),latest,events:records,markTrace:await hibMarkTrace()},null,2);try{await navigator.clipboard.writeText(report)}catch(_){const t=document.createElement('textarea');t.value=report;document.body.append(t);t.select();document.execCommand('copy');t.remove()}};
+ $('copy').onclick=async()=>{const report=JSON.stringify({version:'RC160',captured:new Date().toISOString(),latest,events:records,markTrace:await hibMarkTrace(tabId)},null,2);try{await navigator.clipboard.writeText(report)}catch(_){const t=document.createElement('textarea');t.value=report;document.body.append(t);t.select();document.execCommand('copy');t.remove()}};
  browser.tabs.onUpdated.addListener((id,change)=>{if(id===tabId&&change.status==='complete')refresh()});browser.storage.onChanged.addListener((changes,area)=>{if(area==='local'&&(changes.enabledSites||changes.siteMediaModes||changes.hibRc139ScanVideoHosts||changes.hibRc158CardLayouts||changes[activeKey]))refresh();});setInterval(refresh,2500);await refresh();
 })();
 /* ===== END SECTION 2 — CARD INVENTORY MONITOR / TELEMETRY ===== */

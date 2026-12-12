@@ -62,6 +62,9 @@ footer a:hover{text-decoration:underline}
 footer svg{width:15px;height:15px}
 
 </style></head><body>
+  <!-- HIB 3.1.208: visible site-test reset control. -->
+  
+
 
 <header>
  <img src="icons/badge-256.png" alt="Host Imagus Bridge logo">
@@ -99,7 +102,8 @@ footer svg{width:15px;height:15px}
   <h2>Video Playback Settings</h2>
  </div>
  <div class="row"><label for="volume"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16 8.5a5 5 0 0 1 0 7"/></svg>Default Volume</label><input type="range" id="volume" min="0" max="100" step="1" value="100"><div class="pct"><input type="number" id="volumePct" min="0" max="100" step="1" value="100" aria-label="Default volume percent"><b>%</b></div></div>
- <div class="row"><label for="startMuted"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M17 9l5 6M22 9l-5 6"/></svg>Start Muted</label><label class="switch"><input type="checkbox" id="startMuted"><span></span></label></div>
+ <div class="row"><label for="boost" title="Boosts the video above 100%, using the browser's own audio mixing. Useful for quiet sources."><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16 7a7 7 0 0 1 0 10"/><path d="M19 4a11 11 0 0 1 0 16"/></svg>Default Volume Boost</label><input type="range" id="boost" min="100" max="400" step="10" value="100"><div class="pct"><input type="number" id="boostPct" min="100" max="400" step="10" value="100" aria-label="Default volume boost percent"><b>%</b></div></div>
+ <div class="row"><label for="startMuted"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M17 9l5 6M22 9l-5 6"/></svg>Start Muted</label><label class="switch"><input type="checkbox" id="startMuted"><span></span></label><label for="fmtBadges" title="A small HIB badge in the corner of a page video: speaker = its sound only plays in HIB; video = the picture only plays in HIB; arrow = neither plays, the file can be saved" style="display:flex;align-items:center;gap:8px;margin-left:auto"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6" width="19" height="12" rx="6"/><circle cx="8.5" cy="12" r="2.2"/><path d="M13.5 12h5"/></svg>HIB Badge</label><label class="switch"><input type="checkbox" id="fmtBadges"><span></span></label></div>
 </section>
 
 <section class="card">
@@ -113,8 +117,8 @@ footer svg{width:15px;height:15px}
   <h2>Video Hover Delay</h2>
  </div>
  <div class="delayRow">
-  <div><input type="range" id="hoverDelay" min="1" max="10" step="1" value="2" style="width:100%"><div class="ticks"><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span><span>6</span><span>7</span><span>8</span><span>9</span><span>10</span></div></div>
-  <div class="delayBox" id="delayValue">2 seconds</div>
+  <div><input type="range" id="hoverDelay" min="1" max="10" step="1" value="3" style="width:100%"><div class="ticks"><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span><span>6</span><span>7</span><span>8</span><span>9</span><span>10</span></div></div>
+  <div class="delayBox" id="delayValue">3 seconds</div>
  </div>
 </section>
 
@@ -127,4 +131,5 @@ footer svg{width:15px;height:15px}
 
 <div id="status" role="status"></div>
 <footer><span id="version">Host Imagus Bridge</span></footer>
-<script src="activation_popup.js"></script></body></html>
+<script src="activation_popup.js"></script>
+</body></html>

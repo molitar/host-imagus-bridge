@@ -37,36 +37,15 @@ select{width:100%;min-width:0;border:1px solid #b8c2d0;border-radius:6px;backgro
    <button class="btn" id="requestBtn" title="Ask for a new site to be supported, or suggest a new feature."><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>Submit Request</button>
    <!-- Report Issue: captures the diagnostic report of the page you are on, copies it, and opens a pre-filled GitHub bug report (user pastes + submits). -->
    <button class="btn" id="reportBug" title="Something does not work on a site. Copies HIB's diagnostic report for the page you are on and opens a pre-filled GitHub bug report: paste the report and press Submit."><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 13h4l2-6 4 12 2-6h4"/></svg>Report Issue</button>
+   <button class="btn" id="betaBtn" title="Experimental features: stream capture, fast scan, download button, FFmpeg companion."><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h6M10 3v6L5 19a1.5 1.5 0 0 0 1.3 2h11.4A1.5 1.5 0 0 0 19 19l-5-10V3"/></svg>Beta</button>
+   <button class="btn" id="sieveBtn" title="Import or export Imagus Reborn sieve rules."><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18l-7 8v6l-4 2v-8z"/></svg>Image Sieve</button>
+   <button class="btn" id="diagBtn" hidden title="Support tools: Diagnostics mode, Clear Site Test Data, tab diagnostics and playback testers."><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>Diagnostics</button>
  </div>
  <div class="grid" id="requestChoice" hidden style="margin-top:6px">
   <button class="btn" id="reportSite" title="Ask for a new site to be supported. Copies HIB's diagnostic report for the page you are on and opens a pre-filled GitHub site request: paste the report and press Submit.">Request Site</button>
   <button class="btn" id="reportFeature" title="Suggest a new feature or an improvement. Opens a pre-filled GitHub feature request (no diagnostic report is needed).">Request Feature</button>
  </div>
- <!-- Backup / Restore panel: stays inside the toolbar popup (no tab, no file chooser, no pasting) -->
- <div id="restoreInline" hidden style="margin-top:8px;border-top:1px solid #d9dde4;padding-top:8px">
-  <div style="font-weight:700;margin-bottom:4px">Backups in your bookmarks</div>
-  <div style="font-size:11px;color:#566275;margin-bottom:3px">Backup folder (only HIB folders are listed; Save Settings writes here and the choice is remembered):</div>
-  <select id="backupFolder"></select>
-  <div style="font-size:11px;color:#566275;margin:8px 0 3px">Backups in this folder, newest first:</div>
-  <div class="row" style="margin:2px 0"><select id="backupList"></select><button class="btn" id="restoreFromList" style="min-height:28px;padding:4px 10px">Restore</button></div>
-  <div id="confirmBox" hidden style="margin-top:8px;padding:8px;border:1px solid #e0b36a;background:#fff7e6;border-radius:7px">
-   <div id="confirmText" style="font-size:12px;margin-bottom:6px"></div>
-   <button class="btn" id="confirmYes" style="min-height:28px;padding:4px 12px;display:inline-flex">Confirm restore</button>
-   <button class="btn" id="confirmNo" style="min-height:28px;padding:4px 12px;display:inline-flex;margin-left:6px">Cancel</button>
-  </div>
- </div>
-</section>
-<section class="card">
- <div class="sectionHead"><h2>Media Display Size</h2>
-  <button class="iconBtn" id="resetSizes" title="Reset to defaults" aria-label="Reset to defaults"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg></button>
- </div>
- <div class="row"><label for="gallerySize">Gallery</label><select id="gallerySize"><option value="legacy">Automatic (fit screen)</option><option value="fit">Fit Screen</option><option value="original">Original</option></select></div>
- <div class="row"><label for="mediaSize">Video</label><select id="mediaSize"></select></div>
- <div class="row" id="customRow" style="display:none"><label for="customW">Custom size</label><div class="dims"><input type="number" id="customW" min="160" max="7680" step="1" value="1280" aria-label="Width"><span>×</span><input type="number" id="customH" min="90" max="4320" step="1" value="720" aria-label="Height"><span class="px">px</span></div></div>
- <div class="sectionHead" style="margin-top:6px"><h2>Video Player</h2></div>
- <div class="row"><label for="source">Preferred Source</label><select id="source"><option value="auto">Automatic (best available)</option><option value="mp4">MP4</option><option value="hls">HLS</option></select></div>
-</section>
-<section class="card">
+ <div id="betaPanel" hidden style="margin-top:8px;border-top:1px solid #d9dde4;padding-top:8px">
  <div class="sectionHead"><h2>Beta features</h2></div>
  <div class="row"><label for="rc360toggle" style="flex:1">Capture streams that have no direct address</label><input type="checkbox" id="rc360toggle"></div>
  <div style="font-size:11px;color:#566275;margin:3px 0">For pages like Mega or Google Drive. Turn it on, reload the video page, start the video, then right-click the card as usual. Affects every page until turned off.</div>
@@ -76,13 +55,93 @@ select{width:100%;min-width:0;border:1px solid #b8c2d0;border-radius:6px;backgro
  <div style="font-size:11px;color:#566275;margin:3px 0">For videos that use the HEVC (H.265) codec. Firefox plays them with a decoder already on your computer. Turn this on and HIB checks for one; if none is found it points you to the Microsoft Store. HIB installs nothing.</div>
  <div id="hevcStatus" hidden style="font-size:11.5px;margin:4px 0"></div>
  <button class="btn" id="hevcStore" hidden>Open Microsoft Store: HEVC Video Extensions</button>
+ <div class="row" style="margin-top:8px"><label for="fastScanToggle" style="flex:1">Fast scan on HTML5 pages</label><input type="checkbox" id="fastScanToggle"></div>
+ <div style="font-size:11px;color:#566275;margin:3px 0">For a page whose video elements show real file addresses (the SITE chip in the player says HTML5): HIB checks each address with one tiny request and takes the largest real video without waiting for it to play. Adverts are small, the episode is large. If it cannot, the normal scan runs. Turn it off if a site ever gives the wrong video.</div>
+ <div class="row" style="margin-top:12px"><label for="fcToggle" style="flex:1">FFmpeg companion (optional, advanced)</label><input type="checkbox" id="fcToggle"></div>
+ <div style="font-size:11px;color:#566275;margin:3px 0">Lets HIB play videos that neither the browser nor HIB can (for example 4:2:2 / 4:4:4 / 12-bit HEVC) by converting them on the fly with YOUR copy of FFmpeg. Off by default: if you leave it off, HIB works exactly as before. It needs a small helper program on this computer (one-time setup: run install_companion.bat in the companion folder; it needs Python 3). The helper only listens on this computer. When you switch this on, the browser asks for the "native messaging" permission.</div>
+ <div id="fcBox" style="display:none">
+  <div id="fcSteps" style="font-size:12px;margin:6px 0;line-height:1.55;background:#f3f6fb;border:1px solid #d5dde9;border-radius:6px;padding:8px 10px;color:#2b3445">
+   <b>Setup, step by step</b><br>
+   <span id="fcS1">&#9675;</span> 1. The helper program is installed (run <i>install_companion.bat</i> once, in the ffmpeg-companion folder).<br>
+   <span id="fcS2">&#9675;</span> 2. FFmpeg is found (leave the folder box empty if FFmpeg is on your PATH, or type its folder).<br>
+   <span id="fcS3">&#9675;</span> 3. Ready. Nothing else to do: open a video HIB cannot play and it is converted on its own.<br>
+   <span style="color:#566275">Press <b>Check the companion</b> after any change. The steps turn green when they are done.</span>
+  </div>
+
+  <div class="row"><label for="fcDir" style="flex:1">FFmpeg folder</label><input type="text" id="fcDir" placeholder="C:\Tools\ffmpeg" style="flex:2" spellcheck="false"></div>
+  <div class="row"><label for="fcMaxH" style="flex:1">Largest picture</label><select id="fcMaxH"><option value="2160">4K</option><option value="1440">1440p</option><option value="1080">1080p (recommended)</option><option value="720">720p</option><option value="0">As the video is</option></select></div>
+  <div class="row"><label for="fcEnc" style="flex:1">Video encoder</label><select id="fcEnc"><option value="auto">Automatic (software x264)</option><option value="h264_amf">AMD graphics card (AMF)</option><option value="h264_nvenc">NVIDIA graphics card (NVENC)</option><option value="h264_qsv">Intel Quick Sync</option></select></div>
+  <div class="row"><button type="button" id="fcCheck">Check the companion</button></div>
+  <div id="fcStatus" style="font-size:12px;margin:4px 0;line-height:1.4"></div>
+ </div>
+ </div>
+ <div id="sievePanel" hidden style="margin-top:8px;border-top:1px solid #d9dde4;padding-top:8px">
+ <div class="sectionHead"><h2>Image Sieve Rules</h2></div>
+ <div style="font-size:11px;color:#566275;margin:3px 0 7px">Import an Imagus Reborn sieve JSON file. Saved sieve definitions are site configuration; imported scripts are NOT executed by this build. Existing image resolvers continue unchanged.</div>
+ <div style="font-size:11px;margin-bottom:7px">If the file picker does not respond from this popup, <a href="#" id="sieveOpenTab">open this page in its own tab</a> first - a few browsers close an extension's toolbar popup the moment its native file dialog opens.</div>
+ <div class="grid">
+  <button class="btn" type="button" id="sieveImport">Load Sieve JSON</button>
+  <button class="btn" type="button" id="sieveExport">Export Sieve JSON</button>
+ </div>
+ <input type="file" id="sieveFile" accept=".json,application/json" hidden>
+ <div id="sieveList" style="margin-top:7px;font-size:11.5px;max-height:220px;overflow-y:auto"></div>
+ <div id="sieveStatus" role="status" style="font-size:11px;white-space:pre-wrap;color:#155aa1;margin-top:4px"></div>
+ </div>
+ <div id="diagPanel" hidden style="margin-top:8px;border-top:1px solid #d9dde4;padding-top:8px">
+  <div class="sectionHead"><h2>Diagnostics (support only)</h2></div>
+  <div class="row"><label for="devDiag" style="flex:1">Diagnostics mode</label><input type="checkbox" id="devDiag"></div>
+  <div style="font-size:11px;color:#566275;margin:3px 0 6px">On: automatic diagnostic window, 4 px card outlines and the support tools below. Off by default: turn it on only when troubleshooting. Reload open pages after changing it. Click the Tools title 5 times (or press Alt+Shift+D) to hide Diagnostics.</div>
+  <div style="padding:8px;border:1px solid #aab8cf;border-radius:8px">
+   <button id="hibRc208ClearSiteTestData" type="button" class="btn" style="width:100%;justify-content:center;font-weight:600">Clear Site Test Data</button>
+   <div id="hibRc208ResetMessage" role="status" style="font-size:11px;margin-top:5px;overflow-wrap:anywhere">Clears this site's HIB test results. Keeps login and settings.</div>
+  </div>
+  <div class="row"><label for="autodiag" style="flex:1">Automatic diagnostic window</label><input type="checkbox" id="autodiag"></div>
+  <div style="font-size:11px;color:#566275;margin:3px 0">Opens the live card monitor for enabled video sites. Needs Diagnostics mode.</div>
+  <div class="row"><button class="btn" id="rc360copy">Copy Current Tab Diagnostics</button><button class="btn" id="rc360clear">Clear</button></div>
+  <div class="sectionHead" style="margin-top:10px"><h2>Playback testers</h2></div>
+  <div class="row"><button class="btn" id="hevcLabTest" type="button">Test HEVC Decoder (WASM)</button><button class="btn" id="urlPlayTest" type="button">Direct URL playback test</button></div>
+ </div>
+
+ <!-- Backup / Restore panel: stays inside the toolbar popup (no tab, no file chooser, no pasting) -->
+ <div id="restoreInline" hidden style="margin-top:8px;border-top:1px solid #d9dde4;padding-top:8px">
+  <div style="font-weight:700;margin-bottom:4px">Backups in your bookmarks</div>
+  <div style="font-size:11px;color:#566275;margin-bottom:3px">Backup folder (only HIB folders are listed; Save Settings writes here and the choice is remembered):</div>
+  <select id="backupFolder"></select>
+  <div style="font-size:11px;color:#566275;margin:8px 0 3px">Backups in this folder, newest first:</div>
+  <div class="row" style="margin:2px 0"><select id="backupList"></select><button class="btn" id="restoreFromList" style="min-height:28px;padding:4px 10px">Restore</button></div>
+  <div id="confirmBox" hidden style="margin-top:8px;padding:8px;border:1px solid #e0b36a;background:#fff7e6;border-radius:7px">
+   <div id="confirmText" style="font-size:12px;margin-bottom:6px"></div>
+   <label style="display:block;font-size:12px;margin-bottom:6px"><input type="checkbox" id="restoreMerge" checked> Keep the sites, cards and settings I have now that are NOT in this backup (merge). Untick to replace everything with the backup.</label>
+   <button class="btn" id="confirmYes" style="min-height:28px;padding:4px 12px;display:inline-flex">Confirm restore</button>
+   <button class="btn" id="confirmNo" style="min-height:28px;padding:4px 12px;display:inline-flex;margin-left:6px">Cancel</button>
+  </div>
+ </div>
 </section>
+
+<section class="card">
+ <div class="sectionHead"><h2>Media Display Size</h2>
+  <button class="iconBtn" id="resetSizes" title="Reset to defaults" aria-label="Reset to defaults"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg></button>
+ </div>
+ <div class="row"><label for="gallerySize">Gallery</label><select id="gallerySize"></select></div>
+<div class="row" id="galleryCustomRow" style="display:none">
+  <label for="galleryCustomW">Image window custom size</label>
+  <div class="dims">
+    <input type="number" id="galleryCustomW" min="160" max="7680"
+           step="1" value="960" aria-label="Gallery width">
+    <span>×</span>
+    <input type="number" id="galleryCustomH" min="90" max="4320"
+           step="1" value="540" aria-label="Gallery height">
+  </div>
+</div>
+
+ <div class="row"><label for="mediaSize">Video window size</label><select id="mediaSize"></select></div>
+ <div class="row" id="customRow" style="display:none"><label for="customW">Custom size</label><div class="dims"><input type="number" id="customW" min="160" max="7680" step="1" value="1280" aria-label="Width"><span>×</span><input type="number" id="customH" min="90" max="4320" step="1" value="720" aria-label="Height"><span class="px">px</span></div></div>
+ <div class="sectionHead" style="margin-top:6px"><h2>Video Player</h2></div>
+ <div class="row"><label for="quality">Preferred quality</label><select id="quality"><option value="highest">Highest available</option><option value="auto">Automatic (adaptive)</option><option value="2160">4K (2160p)</option><option value="1440">2K (1440p)</option><option value="1080">1080p</option><option value="720">720p</option><option value="480">480p</option><option value="360">360p</option><option value="240">240p</option></select></div>
+ <div style="font-size:11px;color:#566275;margin:3px 0 6px">The picture quality a video starts in when it offers several (HLS, DASH or a list of qualities). 1080p means the best quality up to 1080p. A quality you pick in the player for a site is remembered for that site and wins over this. A video that has only one quality plays as it is.</div>
+</section>
+
 <!-- Developer section: hidden. Click the "Tools" title 5 times (within 2.5 s) or press Alt+Shift+D to show / hide it; the choice is remembered in this profile (hibDevUnlocked). -->
-<section class="card" id="devSection" hidden>
- <div class="sectionHead"><h2>Developer</h2></div>
- <div class="row"><label for="devDiag" style="flex:1">Diagnostics mode</label><input type="checkbox" id="devDiag"></div>
- <div style="font-size:11px;color:#566275;margin:3px 0 6px">On: automatic diagnostic window, 4 px card outlines and the support tools. Reload open pages after changing it. Click the Tools title 5 times (or press Alt+Shift+D) to hide this section.</div>
- <div class="grid"><button class="btn" id="devOpen">Diagnostics tools</button></div>
-</section>
+
 <div id="status" role="status"></div>
-<script src="tools.js"></script></body></html>
+<script src="tools.js"></script><script src="hib_rc208_test_reset.js"></script></body></html>

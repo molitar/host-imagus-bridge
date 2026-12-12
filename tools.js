@@ -2,6 +2,155 @@
 /* Tools page: Manage Sites, Submit Request / Report Issue, Save / Restore Settings. (Pick Card stays on the toolbar: it needs the page you are on.) */
 (async()=>{
  const $=id=>document.getElementById(id);
+ /* HIB-V295-SIEVE-JSON-MANAGER: configuration import/export only; never execute imported scripts.
+  * HIB-V303: per-sieve Edit added - a sieve's token (inside its 'res' text, e.g. the Sankaku
+  * accessToken variant) expires and needs updating without re-exporting a whole new file. */
+ const sieveKey='hibSieveDefinitionsV1';
+ const sieveStatus=m=>{$('sieveStatus').textContent=m;};
+ /* HIB394_SIEVE_FIELD_ALLOWLIST: checked against a real export of 847 current Imagus Reborn
+  * sieves (C:\Renamers\SMH Merger\Imagus_2026.11.15.zip) - 'loop' (105 sieves), 'useimg' (63)
+  * and 'dc' (16) are genuinely used and were missing here, so importing any of those sieves
+  * was rejected outright; 'use' never appears in any real sieve (0 matches) and was likely a
+  * typo for 'useimg' - left in place since keeping an unused field costs nothing, but it is
+  * not what real sieves actually send. */
+ const sieveAllowedFields=new Set(['link','url','res','note','img','to','use','useimg','ci','off','loop','dc']);
+ const getSieves=async()=>{
+   const data=await browser.storage.local.get(sieveKey);
+   const rules=data[sieveKey];
+   return rules&&typeof rules==='object'&&!Array.isArray(rules)?rules:{};
+ };
+ /* Shared by file-import and the per-sieve editor: validates a {name:rule,...} object,
+  * returns the validated entries, throws with a human-readable reason otherwise. */
+ const validateSieveEntries=(parsed,{maxEntries=200}={})=>{
+   if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw Error('Expected a JSON object of named sieves.');
+   const entries=Object.entries(parsed);
+   if(!entries.length||entries.length>maxEntries)throw Error('Expected 1–'+maxEntries+' sieve definitions.');
+   const result=Object.create(null);
+   for(const [name,rule] of entries){
+     if(!name||name.length>160||name==='__proto__'||name==='constructor'||name==='prototype')throw Error('Invalid sieve name.');
+     if(!rule||typeof rule!=='object'||Array.isArray(rule)||typeof rule.link!=='string'||!rule.link.trim()||rule.link.length>4000)throw Error('Invalid link expression in '+name);
+     new RegExp(rule.link);
+     for(const [key,value] of Object.entries(rule)){
+       if(!sieveAllowedFields.has(key))throw Error('Unsupported sieve field '+key+' in '+name);
+       if(typeof value!=='string'&&typeof value!=='number'&&typeof value!=='boolean')throw Error('Invalid sieve value in '+name);
+     }
+     result[name]=rule;
+   }
+   return result;
+ };
+ /* A sieve is only ever actively RESOLVED if hib_sieve_compat.js ships a native resolver for its
+  * exact shape (today: Sankaku/Idolcomplex, recognized the same way card_still_popup.js does - by
+  * what the sieve's own 'link' regex captures on a canary URL, not by a name or hostname check
+  * here). Anything else is stored and matched, but not yet resolved - see [[hib-sieve-system]]. */
+ const sieveNativelyResolved=rule=>{
+   try{
+     const re=new RegExp(rule.link);
+     for(const host of ['sankakucomplex.com/posts/x','chan.sankakucomplex.com/posts/x','idolcomplex.com/posts/x']){
+       const m=re.exec(host);
+       if(m&&/^(?:(?:chan\.)?sankaku|idol)$/i.test(m[1]||''))return true;
+     }
+   }catch(_){}
+   return false;
+ };
+ const renderSieves=async()=>{
+   const rules=await getSieves();
+   const names=Object.keys(rules).sort();
+   const parent=$('sieveList'); parent.replaceChildren();
+   if(!names.length){parent.textContent='No imported sieve rules.';return;}
+   for(const name of names){
+     const line=document.createElement('div');
+     line.style.cssText='display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:4px 0;border-top:1px solid #e5e7eb';
+     const label=document.createElement('span');label.style.cssText='flex:1;overflow-wrap:anywhere';
+     label.textContent=name+' · stored, '+(sieveNativelyResolved(rules[name])?'resolved natively':'matched only - no native resolver yet');
+     const edit=document.createElement('button');
+     edit.type='button';edit.textContent='Edit';
+     edit.title='Edit this sieve\'s JSON directly (e.g. to paste in a refreshed token)';
+     edit.style.cssText='padding:3px 6px;cursor:pointer';
+     const remove=document.createElement('button');
+     remove.type='button';remove.textContent='Remove';
+     remove.title='Remove only this imported sieve definition';
+     remove.style.cssText='padding:3px 6px;cursor:pointer';
+     remove.onclick=async()=>{
+       if(!confirm('Remove imported sieve '+name+'? This does not remove Managed Sites or site rules.'))return;
+       const current=await getSieves();delete current[name];
+       await browser.storage.local.set({[sieveKey]:current});
+       await renderSieves();sieveStatus('Removed '+name+'. Existing resolvers unchanged.');
+     };
+     edit.onclick=()=>{
+       if(line.querySelector('textarea'))return;   // already open
+       const box=document.createElement('div');box.style.cssText='flex-basis:100%;margin-top:6px';
+       const area=document.createElement('textarea');
+       area.value=JSON.stringify({[name]:rules[name]},null,2);
+       area.style.cssText='width:100%;min-height:160px;font:11px monospace;box-sizing:border-box';
+       const save=document.createElement('button');save.type='button';save.textContent='Save';save.style.cssText='padding:3px 6px;cursor:pointer;margin-top:4px';
+       const cancel=document.createElement('button');cancel.type='button';cancel.textContent='Cancel';cancel.style.cssText='padding:3px 6px;cursor:pointer;margin-top:4px;margin-left:4px';
+       save.onclick=async()=>{
+         try{
+           const parsed=JSON.parse(area.value);
+           const validated=validateSieveEntries(parsed,{maxEntries:1});
+           const current=await getSieves();
+           delete current[name];   // a rename in the edited JSON drops the old key
+           Object.assign(current,validated);
+           if(Object.keys(current).length>200)throw Error('Total rule limit exceeded.');
+           await browser.storage.local.set({[sieveKey]:current});
+           await renderSieves();
+           sieveStatus('Saved '+Object.keys(validated).join(', ')+'.');
+         }catch(error){sieveStatus('Edit failed: '+String(error.message||error)+'. No sieve rules changed.');}
+       };
+       cancel.onclick=()=>box.remove();
+       box.append(area,document.createElement('br'),save,cancel);line.append(box);
+     };
+     line.append(label,edit,remove);parent.append(line);
+   }
+ };
+ $('sieveOpenTab').onclick=e=>{e.preventDefault();browser.tabs.create({url:browser.runtime.getURL('tools.html')});};
+ /* HIB394_SIEVE_IMPORT_POPUP_REDIRECT: a toolbar popup is not a tracked tab, so
+  * browser.tabs.getCurrent() resolves to undefined there (and only there - a real
+  * tab always resolves). Several browsers close an extension's popup the instant
+  * its native file-picker dialog opens, silently dropping the click with nothing
+  * for the user to see - the inline hint above this button already explained the
+  * workaround, but required noticing and clicking a separate link first. Detect
+  * the popup case here and do the tab-open + re-import automatically instead. */
+ $('sieveImport').onclick=async()=>{
+   let inTab=true;
+   try{inTab=!!(await browser.tabs.getCurrent());}catch(_){inTab=false;}
+   if(!inTab){
+    sieveStatus('Opening this page in its own tab - the file picker cannot reliably open from a popup.');
+    await browser.tabs.create({url:browser.runtime.getURL('tools.html')+'#sieveAutoImport'});
+    return;
+   }
+   $('sieveFile').value='';$('sieveFile').click();
+ };
+ if(location.hash==='#sieveAutoImport'){
+  history.replaceState(null,'',location.pathname+location.search);
+  $('sievePanel').hidden=false;
+  setTimeout(()=>{$('sieveFile').value='';$('sieveFile').click();},50);
+ }
+ $('sieveFile').onchange=async()=>{
+   const file=$('sieveFile').files?.[0];if(!file)return;
+   if(file.size>1024*1024){sieveStatus('File exceeds 1 MiB limit.');return;}
+   try{
+     const parsed=JSON.parse(await file.text());
+     const imported=validateSieveEntries(parsed);
+     const current=await getSieves();
+     const merged={...current,...imported};
+     if(Object.keys(merged).length>200)throw Error('Total rule limit exceeded.');
+     await browser.storage.local.set({[sieveKey]:merged});
+     await renderSieves();
+     sieveStatus('Imported '+Object.keys(imported).length+' sieve(s) from '+file.name+'. Definitions saved; Sankaku/Idolcomplex sieves are resolved natively, others are matched only.');
+   }catch(error){sieveStatus('Import failed: '+String(error.message||error)+'. No sieve rules changed.');}
+ };
+ $('sieveExport').onclick=async()=>{
+   const rules=await getSieves();
+   if(!Object.keys(rules).length){sieveStatus('No sieves to export.');return;}
+   const blob=new Blob([JSON.stringify(rules,null,2)+'\n'],{type:'application/json'});
+   const url=URL.createObjectURL(blob);
+   const a=document.createElement('a');a.href=url;a.download='HIB_Imagus_Sieve_Rules.json';
+   document.body.append(a);a.click();a.remove();
+   setTimeout(()=>URL.revokeObjectURL(url),10000);
+   sieveStatus('Exported '+Object.keys(rules).length+' sieve definition(s).');
+ };
+ renderSieves().catch(e=>sieveStatus('Sieve list unavailable: '+String(e)));
  const params=new URLSearchParams(location.search);
  const keep=params.get('site')?'?site='+encodeURIComponent(params.get('site')):'';
  const say=m=>{$('status').textContent=m;};
@@ -9,16 +158,49 @@
  $('manage').onclick=()=>{location.href='manage_sites.html'+keep;};
  /* Developer section (hidden): 5 clicks on the "Tools" title within 2.5 s show / hide it. It holds Diagnostics mode (hibDiagMode, OFF by default) and the way to the Diagnostics tools. */
  const devStore=await browser.storage.local.get(['hibDevUnlocked','hibDiagMode']);
- $('devSection').hidden=devStore.hibDevUnlocked!==true;
+ $('diagBtn').hidden=devStore.hibDevUnlocked!==true;
  /* 3.0.1: Diagnostics mode only exists while the Developer section is shown. Hidden = off (also repairs a value left on by an earlier hide). */
  if(devStore.hibDevUnlocked!==true&&devStore.hibDiagMode===true){devStore.hibDiagMode=false;await browser.storage.local.set({hibDiagMode:false});}
  $('devDiag').checked=devStore.hibDiagMode===true;
  $('devDiag').onchange=async()=>{await browser.storage.local.set({hibDiagMode:$('devDiag').checked});say('Diagnostics mode '+($('devDiag').checked?'on':'off')+'. Reload open pages to apply.');};
- $('devOpen').onclick=()=>{location.href='diagnostics.html'+keep;};
+
+ $('diagBtn').onclick=()=>{$('diagPanel').hidden=!$('diagPanel').hidden;};
+ /* HIB 3.1.371: the Diagnostics page tools live here now (moved from diagnostics.html). */
+ {
+  const hibWebsiteTab=async()=>{
+   let tb=(await browser.tabs.query({active:true,currentWindow:true}))[0];
+   if(tb&&/^https?:/i.test(tb.url||''))return tb;
+   const all=(await browser.tabs.query({})).filter(x=>/^https?:/i.test(x.url||'')).sort((x,y)=>(y.lastAccessed||0)-(x.lastAccessed||0));
+   return all[0]||tb;
+  };
+  const dtab=await hibWebsiteTab();
+  const dstore=await browser.storage.local.get(['hibDiagMode','hibAutoDiagnostics']);
+  const applyDiag=on=>{for(const id of ['rc360copy','rc360clear','autodiag'])$(id).disabled=!on;};
+  $('autodiag').checked=dstore.hibAutoDiagnostics===true;applyDiag($('devDiag').checked);
+  $('devDiag').addEventListener('change',()=>applyDiag($('devDiag').checked));
+  $('autodiag').onchange=async()=>{await browser.storage.local.set({hibAutoDiagnostics:$('autodiag').checked});say('Automatic diagnostic window '+($('autodiag').checked?'on':'off')+'.');};
+  /* HIB_UNIFIED_QUICK_COPY_PRIVACY_V1:
+   * Sanitize quick-copy diagnostics without changing media behavior. */
+  const hibSafeDiagnosticCopy=raw=>String(raw)
+   .replace(/(https?:\/\/[^\s"'<>?#\\]+)[?#][^\s"'<>\\]*/g,'$1?[removed]')
+   .replace(/moz-extension:\/\/[0-9a-f-]{36}/gi,'moz-extension://[id]')
+   .replace(/\b(fy|token|access_token|auth_token|api_key|apikey|signature|sig|sessionid|password|authorization|cookie)\s*[:=]\s*["']?[^"',\s}\]]+/gi,'$1=[redacted]')
+   .replace(/(?=(?:[A-Za-z0-9_]|%2[FBfb]|%3[Dd])*[A-Z])(?=(?:[A-Za-z0-9_]|%2[FBfb]|%3[Dd])*[a-z])(?=(?:[A-Za-z0-9_]|%2[FBfb]|%3[Dd])*\d)(?:[A-Za-z0-9_]|%2[FBfb]|%3[Dd]){20,}/g,'[token]');
+  $('rc360copy').onclick=async()=>{
+   const r=await browser.runtime.sendMessage({type:'hib-rc360-get',tabId:dtab?.id});
+   const lines=['HIB BYTE-TRANSFER ACK DIAGNOSTICS','Tab: '+(dtab?.url?new URL(dtab.url).origin:'unknown'),'Page: '+String(dtab?.url||'').slice(0,200)];
+   if(!(r.records||[]).length)lines.push('(no diagnostic events recorded for this tab yet: turn Diagnostics mode on, reload the page and try again)');
+   for(const x of (r.records||[]))lines.push(x.time+' frame='+x.frameId+' '+x.event+' '+x.detail);
+   await navigator.clipboard.writeText(hibSafeDiagnosticCopy(lines.join('\n')));say('Copied '+(r.records||[]).length+' diagnostic events.');
+  };
+  $('rc360clear').onclick=async()=>{await browser.runtime.sendMessage({type:'hib-rc360-clear',tabId:dtab?.id});say('Current tab diagnostics cleared.');};
+  $('hevcLabTest').onclick=()=>{browser.tabs.create({url:browser.runtime.getURL('hevc_rc349_lab.html')}).catch(e=>say('Unable to open the HEVC decoder test: '+String(e)));};
+  $('urlPlayTest').onclick=()=>{browser.tabs.create({url:browser.runtime.getURL('hib_url_test.html')}).catch(e=>say('Unable to open the URL playback test: '+String(e)));};
+ }
  /* Two ways to show / hide the Developer section: click the "Tools" title 5 times within 2.5 s, or press Alt+Shift+D while this page is open. */
  const toggleDev=async()=>{
-  const show=$('devSection').hidden;
-  await browser.storage.local.set({hibDevUnlocked:show});$('devSection').hidden=!show;if(!show){await browser.storage.local.set({hibDiagMode:false});$('devDiag').checked=false;}
+  const show=$('diagBtn').hidden;
+  await browser.storage.local.set({hibDevUnlocked:show});$('diagBtn').hidden=!show;if(!show){$('diagPanel').hidden=true;await browser.storage.local.set({hibDiagMode:false});$('devDiag').checked=false;}
   say(show?'Developer section shown.':'Developer section hidden.');
  };
  {let taps=0,tapTimer=null;
@@ -80,7 +262,7 @@
   try{
    /* The toolbar popup reports the tab you are on. "?reportUrl=<address prefix>" (used only by developer test scripts) reports the first tab whose address starts with it. */
    const forced=params.get('reportUrl');
-   const tab=forced?(await browser.tabs.query({})).find(t=>String(t.url).startsWith(forced)):(await browser.tabs.query({active:true,currentWindow:true}))[0];
+   const tab=forced?(await browser.tabs.query({})).find(t=>String(t.url).startsWith(forced)):(await (async()=>{let a=(await browser.tabs.query({active:true,currentWindow:true}))[0];if(a&&/^https?:/i.test(a.url||''))return a;const all=(await browser.tabs.query({})).filter(x=>/^https?:/i.test(x.url||'')).sort((x,y)=>(y.lastAccessed||0)-(x.lastAccessed||0));return all[0]||a;})());
    if(!tab)throw Error('No page tab to report on');
    const man=browser.runtime.getManifest();
    let host='';try{host=new URL(tab.url).hostname;}catch(e){}
@@ -88,26 +270,69 @@
    /* Where the video really comes from. The page you are on is often not the video's site (animeid page -> nhplayer.com page -> media file on another host), so the
     * report names all three: the card's video page (from the current card trace), the media file / player engine of the last discovery. */
    const video={page:'',media:'',engine:''};
+   const hostOf=u=>{try{return new URL(u).hostname;}catch(e){return '';}};
+   let discoveryNote='';
    try{
     const tr0=await browser.runtime.sendMessage({type:'hib-rc360-get',tabId:tab.id});
     const keys=((tr0&&tr0.trace386)||[]).map(x=>x&&x.d&&x.d.key).filter(k=>/^url:https?:/.test(k||''));
     if(keys.length)video.page=String(keys[keys.length-1]).slice(4);
     const st0=await browser.storage.local.get('hibRc75LastDiscovery');const d0=st0.hibRc75LastDiscovery;
-    if(d0){video.media=String(d0.url||d0.candidateUrl||'');video.engine=[d0.mediaFormat,d0.rc150DetectedEngine].filter(Boolean).join(' / ');}
+    if(d0){
+     /* 3.1.162: hibRc75LastDiscovery is a single GLOBAL slot, not per-page - a stale entry from an earlier, unrelated site (e.g. a different video opened
+      * hours ago) used to be shown here as if it belonged to the page being reported, which is actively misleading in a bug report. Only trust it when it
+      * is both recent and for a host this report actually involves (the page itself, or the video page HIB found on it); otherwise call it out as stale. */
+     const ageMin=Number.isFinite(d0.at)?Math.round((Date.now()-d0.at)/60000):null;
+     const discHost=hostOf(d0.pageHref||'');
+     const relevant=!!discHost&&(discHost===host||discHost===hostOf(video.page));
+     const stale=ageMin===null||ageMin>10;
+     if(relevant&&!stale){
+      video.media=String(d0.url||d0.candidateUrl||'');video.engine=[d0.mediaFormat,d0.rc150DetectedEngine].filter(Boolean).join(' / ');
+      discoveryNote='   (captured '+ageMin+' min ago on this page)';
+     }else{
+      discoveryNote=ageMin===null?' (age unknown, pre-3.1.162 data)':' ('+ageMin+' min ago'+(discHost?' on '+discHost:'')+')';
+     }
+    }
    }catch(e){}
-   const hostOf=u=>{try{return new URL(u).hostname;}catch(e){return '';}};
    out.push('Video page: '+(video.page||'(none seen on this page)')+(hostOf(video.page)&&hostOf(video.page)!==host?'   [different site from the page you are on]':''),
-    'Video file: '+(video.media||'(none)')+(video.engine?'   engine: '+video.engine:'')+(video.media?'   (last discovery: may be from an earlier video)':''));
+    'Video file: '+(video.media||'(none for this page'+(discoveryNote?' - last HIB discovery was elsewhere/stale'+discoveryNote:'')+')')+(video.engine?'   engine: '+video.engine:'')+(video.media?discoveryNote:''));
    lastReportVideoHost=hostOf(video.page)&&hostOf(video.page)!==host?hostOf(video.page):'';
 
    await diagPart(out,'HIB SETTINGS FOR THIS SITE',async()=>{
-    const st=await browser.storage.local.get(['enabledSites','siteMediaModes','hibImageSiteHosts','hibRc139ScanVideoHosts','hibDiagMode','hibRC360CaptureEnabled','hibVideoPreferredSource','hibV210VideoDisplaySize','hibV210GalleryDisplaySize']);
+    const st=await browser.storage.local.get(['enabledSites','siteMediaModes','hibImageSiteHosts','hibRc139ScanVideoHosts','hibDiagMode','hibRC360CaptureEnabled','hibVideoPreferredSource','hibV210VideoDisplaySize','hibV210GalleryDisplaySize','hibHoverVideoDelaySeconds']);
     const pick=o=>o&&typeof o==='object'?(Array.isArray(o)?o.filter(x=>String(x).includes(host)):Object.fromEntries(Object.entries(o).filter(([k])=>k===host||k==='www.'+host||('www.'+k)===host))):o;
-    return {videoEnabled:pick(st.enabledSites),mediaMode:pick(st.siteMediaModes),imageSite:pick(st.hibImageSiteHosts),scanVideoHost:pick(st.hibRc139ScanVideoHosts),diagnosticsMode:st.hibDiagMode,captureStreams:st.hibRC360CaptureEnabled===true,preferredSource:st.hibVideoPreferredSource,videoSize:st.hibV210VideoDisplaySize,gallerySize:st.hibV210GalleryDisplaySize};
+    return {videoEnabled:pick(st.enabledSites),mediaMode:pick(st.siteMediaModes),imageSite:pick(st.hibImageSiteHosts),scanVideoHost:pick(st.hibRc139ScanVideoHosts),diagnosticsMode:st.hibDiagMode,captureStreams:st.hibRC360CaptureEnabled===true,preferredSource:st.hibVideoPreferredSource,videoSize:st.hibV210VideoDisplaySize,gallerySize:st.hibV210GalleryDisplaySize,
+      hoverDelaySeconds:Number.isInteger(Number(st.hibHoverVideoDelaySeconds))&&
+       Number(st.hibHoverVideoDelaySeconds)>=1&&
+       Number(st.hibHoverVideoDelaySeconds)<=10
+        ?Number(st.hibHoverVideoDelaySeconds):3};
    });
+   /* 3.1.161: site-gated injection (LOST-FEATURES item 5) means the video/card scripts are not on a page at all unless its host is enabled - this
+    * answers "is HIB even loaded here", the first question for "it does nothing on this site". */
+   await diagPart(out,'SITE-GATED SCRIPT INJECTION (is HIB even loaded on this page)',async()=>{
+    const r=await browser.runtime.sendMessage({type:'hib-rc161-injection-state',host}).catch(()=>null);
+    if(!r)return '(hib_site_injection.js did not answer)';
+    return {registered:r.registered,filesInjected:r.files,activation:r.activation};
+   });
+   let pageLinksRaw=[];
    await diagPart(out,'PAGE CONTENT (links to other hosts with HIB state, videos, iframes)',async()=>{
     const r=await browser.tabs.executeScript(tab.id,{code:PAGE_PROBE});
-    const o=JSON.parse(r&&r[0]||'{}');counts={links:(o.links||[]).length,videos:(o.videos||[]).length,iframes:(o.iframes||[]).length};o.links=(o.links||[]).map(l=>l.href+' | "'+l.text+'"'+(l.img?' | img '+l.img+' '+oneLine(l.imgSize):'')+(l.hib&&Object.keys(l.hib).length?' | '+oneLine(l.hib):'')+(l.nextTag?' | tag: '+l.nextTag:''));o.videos=(o.videos||[]).map(oneLine);o.iframes=(o.iframes||[]).map(f=>f.src+' '+oneLine(f.size));return o;
+    const o=JSON.parse(r&&r[0]||'{}');counts={links:(o.links||[]).length,videos:(o.videos||[]).length,iframes:(o.iframes||[]).length};pageLinksRaw=o.links||[];o.links=(o.links||[]).map(l=>l.href+' | "'+l.text+'"'+(l.img?' | img '+l.img+' '+oneLine(l.imgSize):'')+(l.hib&&Object.keys(l.hib).length?' | '+oneLine(l.hib):'')+(l.nextTag?' | tag: '+l.nextTag:''));o.videos=(o.videos||[]).map(oneLine);o.iframes=(o.iframes||[]).map(f=>f.src+' '+oneLine(f.size));return o;
+   });
+   /* 3.1.162: a report on an image-wrapper site (e.g. sukebei.nyaa.si -> imagetwist.com) previously had NO dedicated section at all - only the video/card
+    * sections above, which are empty and irrelevant on a page that has no video and no HIB cards. This answers "is HIB even set up for the image side
+    * here" and summarizes what the wrapper-link resolver has done with the links PAGE CONTENT already found. */
+   await diagPart(out,'IMAGE WRAPPER STATE (imgpv/ouo/imagetwist/xxpics/DLsite-style wrapper links)',async()=>{
+    const inj=await browser.runtime.sendMessage({type:'hib-rc162-image-injection-state',host}).catch(()=>null);
+    const wrapperLinks=pageLinksRaw.filter(l=>l.hib&&Object.keys(l.hib).length);
+    const resolved=wrapperLinks.filter(l=>Object.keys(l.hib).some(k=>/ready$/i.test(k)));
+    const siteDown=pageLinksRaw.filter(l=>l.nextTag);
+    return {
+     imageSiteRegistered:inj?inj.imageSite:'(hib_img_background.js did not answer)',
+     wrapperLinksFound:wrapperLinks.length,
+     resolved:resolved.length,
+     siteDownTagged:siteDown.length,
+     sample:wrapperLinks.slice(0,8).map(l=>l.href+' | '+oneLine(l.hib))
+    };
    });
    await diagPart(out,'CARDS FOUND BY THE CARD DETECTOR',async()=>{
     const info=await browser.tabs.sendMessage(tab.id,{type:'hib-rc160-capture-info'});
@@ -146,6 +371,44 @@
     if(r&&r.timeout)return '(the subtitle lookup took longer than 12 s)';
     const list=(r&&r.tracks)||[];counts.subtitleTracks=list.length;
     return {tracks:list.map(t=>({kind:t.kind||t.format,label:t.label,detectedLanguage:t.lang,latinScript:t.latin,url:t.url}))};
+   });
+   await diagPart(out,'PAGE QUALITY-MENU PROBE (why a resolution list did or did not appear)',async()=>{
+    if(!video.page&&!video.media)return '(no video page seen on this page)';
+    const r=await browser.runtime.sendMessage({type:'hib-rc161-quality-probe-state',page:video.page||tab.url}).catch(()=>null);
+    if(!r||!r.ok)return '(background did not answer)';
+    return {probeState:r.state,qualitiesFound:r.found};
+   });
+   /* UNIFIED MEDIA DIAGNOSTIC TIMELINE
+    * Diagnostic-only summary; media detection and playback stay untouched. */
+   await diagPart(out,'UNIFIED MEDIA DIAGNOSTICS (VIDEO / IMAGE / GALLERY)',async()=>{
+    const result=await browser.runtime.sendMessage({
+     type:'hib-rc360-get',tabId:tab.id
+    });
+    const records=result&&result.records||[];
+    const relevant=records.filter(x=>
+     /^RC386_|^RC411_|^RC268|^RC279|^RC280|^RC285|^RC297|^RC346|^HIB_/.test(String(x.event||''))
+    );
+    const kind=event=>
+     /^RC386_IMG_GALLERY_/.test(event)?'GALLERY':
+     /^RC386_IMG_/.test(event)?'IMAGE':
+     /^RC386_VIDEO_|^RC386_TAG_|^RC386_OPEN_|^RC268|^RC279|^RC280|^RC285|^RC297|^RC346/.test(event)?'VIDEO':
+     /^RC411_/.test(event)?'PLAYER_POINTER':'GENERAL';
+    const countsByType={VIDEO:0,IMAGE:0,GALLERY:0,PLAYER_POINTER:0,GENERAL:0};
+    for(const x of relevant)countsByType[kind(String(x.event||''))]++;
+    counts.unifiedMediaEvents=relevant.length;
+    return {
+     schema:'hib-unified-media-diagnostics-v1',
+     eventsInTab:relevant.length,
+     countsByType,
+     timeline:relevant.slice(-150).map(x=>({
+      time:x.time,
+      frame:x.frameId,
+      media:kind(String(x.event||'')),
+      event:x.event,
+      detail:x.detail
+     })),
+     note:'A missing event does not establish success or failure.'
+    };
    });
    await diagPart(out,'CURRENT CARD TRACE (video marks / open steps, image resolve + gallery steps) + STREAM RECORDS',async()=>{
     const r=await browser.runtime.sendMessage({type:'hib-rc360-get',tabId:tab.id});
@@ -190,6 +453,9 @@
  $('reportSite').onclick=()=>captureAndOpen('site');
  $('reportFeature').onclick=()=>{openIssue('feature');say('The GitHub feature request form opened: describe your idea and press Submit. GitHub issues are public.');};
  $('requestBtn').onclick=()=>{$('requestChoice').hidden=!$('requestChoice').hidden;};
+ /* HIB 3.1.368: the Beta button opens / closes the beta controls under the button row. */
+ $('betaBtn').onclick=()=>{$('betaPanel').hidden=!$('betaPanel').hidden;};
+ $('sieveBtn').onclick=()=>{$('sievePanel').hidden=!$('sievePanel').hidden;};
  /* ===== END Capture Diagnostics ===== */
  /* HEVC video support (Beta features). Firefox plays HEVC (H.265) through a decoder that is already on the computer; on Windows that is Microsoft's "HEVC Video Extensions"
   * from the Microsoft Store. Turning this on makes HIB check for one and, if there is none, points to the Store. HIB does not install anything. */
@@ -222,15 +488,54 @@
  const betaV=await browser.storage.local.get('hibRC360CaptureEnabled');
  $('rc360toggle').checked=betaV.hibRC360CaptureEnabled===true;
  const dlV=await browser.storage.local.get('hibDownloadEnabled');
+ {const fsV=await browser.storage.local.get('hibFastScan');$('fastScanToggle').checked=fsV.hibFastScan!==false;$('fastScanToggle').onchange=async()=>{await browser.storage.local.set({hibFastScan:$('fastScanToggle').checked});say('Fast scan on HTML5 pages '+($('fastScanToggle').checked?'on':'off')+'.');};}
  $('dlToggle').checked=dlV.hibDownloadEnabled===true;
  $('dlToggle').onchange=async()=>{await browser.storage.local.set({hibDownloadEnabled:$('dlToggle').checked});say('Player download button '+($('dlToggle').checked?'on':'off')+'.');};
+ /* HIB 3.1.97: optional FFmpeg companion */
+ {
+  const FCK={on:'hibFfmpegCompanionEnabled',dir:'hibFfmpegDir',h:'hibFfmpegMaxH',enc:'hibFfmpegEncoder'};
+  const fs=await browser.storage.local.get(Object.values(FCK));
+  const fcSt=t=>{$('fcStatus').textContent=t;};
+  const fcStep=(n,ok)=>{const e=$('fcS'+n);if(e){e.textContent=ok?'✔':'○';e.style.color=ok?'#1a8f3c':'';}};
+  $('fcToggle').checked=fs[FCK.on]===true;$('fcBox').style.display=$('fcToggle').checked?'':'none';
+  $('fcDir').value=fs[FCK.dir]||'';$('fcMaxH').value=String(fs[FCK.h]===undefined?1080:fs[FCK.h]);$('fcEnc').value=fs[FCK.enc]||'auto';
+  const fcCheck=async()=>{
+   fcSt('Checking…');fcStep(1,false);fcStep(2,false);fcStep(3,false);
+   const r=await browser.runtime.sendMessage({type:'hib-fc-status'}).catch(e=>({ok:false,error:String(e)}));
+   if(!r||!r.ok){
+    const e=String((r&&r.error)||'no answer');
+    if(r&&r.needPermission){}else if(!/no such native|not found|exist|postMessage|not available/i.test(e))fcStep(1,true);
+    fcSt(r&&r.needPermission?'The browser has not granted the native messaging permission: switch the option off and on again and accept it.':'Not ready: '+e+(/no such native|not found|exist|postMessage|not available/i.test(e)?'  -  run install_companion.bat in the companion folder first, then press Check.':''));
+    return;
+   }
+   const f=r.ffmpeg||{};fcStep(1,true);fcStep(2,!!f.found);fcStep(3,!!f.found);
+   const fcOld=!(Array.isArray(r.features)&&r.features.includes('styled-subs'))?'  (This companion is older than 1.2.0: downloads still work, but their subtitles are plain SRT. Copy the new ffmpeg-companion folder over the old one and restart the browser for styled subtitles.)':'';
+   fcSt('Companion '+r.version+' is ready.'+fcOld+' '+(f.found?'FFmpeg found: '+String(f.version||'').replace(/^ffmpeg version\s*/,'').slice(0,50)+'  -  encoders: '+(f.encoders||[]).join(', ')+'.  Everything is ready: nothing more to set up. A video HIB cannot play (for example 4:2:2 / 4:4:4 / 12-bit HEVC) is now converted automatically when you open it.':'FFmpeg was NOT found: type the folder that holds ffmpeg.exe and ffprobe.exe, then press Check.'));
+  };
+  $('fcToggle').onchange=async()=>{
+   if($('fcToggle').checked){
+    let ok=false;try{ok=await browser.permissions.request({permissions:['nativeMessaging']});}catch(_){ok=false;}
+    if(!ok){$('fcToggle').checked=false;fcSt('The permission was not granted: the companion stays off.');return;}
+   }
+   await browser.storage.local.set({[FCK.on]:$('fcToggle').checked});
+   $('fcBox').style.display=$('fcToggle').checked?'':'none';
+   say('FFmpeg companion '+($('fcToggle').checked?'on':'off')+'.');
+   if($('fcToggle').checked)void fcCheck();
+   else{try{await browser.permissions.remove({permissions:['nativeMessaging']});}catch(_){}}
+  };
+  $('fcDir').onchange=async()=>{await browser.storage.local.set({[FCK.dir]:$('fcDir').value.trim().replace(/^"|"$/g,'')});void fcCheck();};
+  $('fcMaxH').onchange=async()=>{await browser.storage.local.set({[FCK.h]:Number($('fcMaxH').value)});say('Setting saved.');};
+  $('fcEnc').onchange=async()=>{await browser.storage.local.set({[FCK.enc]:$('fcEnc').value});say('Setting saved.');};
+  $('fcCheck').onclick=()=>void fcCheck();
+  if($('fcToggle').checked)void fcCheck();
+ }
  $('rc360toggle').onchange=async()=>{
   await browser.storage.local.set({hibRC360CaptureEnabled:$('rc360toggle').checked});
   say('Stream capture '+($('rc360toggle').checked?'on':'off')+'. Reload the video page to apply.');
  };
 
- const config=['hibHoverVideoDelaySeconds','hibV210VideoDisplaySize','hibV210GalleryDisplaySize','hibTestVideoPlaybackDefaults','hibVideoPreferredSource','hibPlayerBarOpacity','hibPlayerJumpSeconds'];
- const keys=['enabledSites','siteMediaModes','hibRc139ScanVideoHosts','hibImageSiteHosts','hibRc161LearnedCardRules','hibRc158CardLayouts','hibGalleryDisplaySize','hibVolumeStep',...config];
+ const config=['hibHoverVideoDelaySeconds','hibV210VideoDisplaySize','hibV210GalleryDisplaySize','hibTestVideoPlaybackDefaults','hibVideoPreferredSource','hibTestVideoQualityPreference','hibFastScan','hibPlayerBarOpacity','hibPlayerJumpSeconds','hibPlayerHideSeconds'];
+ const keys=['enabledSites','siteMediaModes','hibRc139ScanVideoHosts','hibImageSiteHosts','hibRc161LearnedCardRules','hibRc158CardLayouts','hibRc199SiteDedupe','hibRc202BlockGalleryVideo','hibRc78VideoProfiles','hibRc133VerifiedSiteRules','hibRc284KnownPlayerEngines','hibGalleryDisplaySize','hibVolumeStep','hibVideoQualityBySite','hibSubtitleSizeSites','hib101CaptionPreferences','hibAssScale',sieveKey,...config];
  const sensitive=/token|secret|password|credential|auth|cookie|api.?key/i;
  /* ===== START Save / Restore settings (bookmarks; everything stays inside the toolbar popup) =====
   * A file chooser cannot be used in the toolbar popup (Firefox closes the popup when it opens) and an add-on cannot read a file or folder from disk, so the backups live
@@ -357,7 +662,7 @@
    const same=kids.find(x=>x.url&&x.title===BK_PREFIX+stamp);
    if(same)await browser.bookmarks.update(same.id,{url});else await browser.bookmarks.create({parentId:folderId,title:BK_PREFIX+stamp,url});
    const mine=(await browser.bookmarks.getChildren(folderId)).filter(x=>x.url&&x.title.startsWith(BK_PREFIX)).sort((x,y)=>y.dateAdded-x.dateAdded);
-   for(const old of mine.slice(14))await browser.bookmarks.remove(old.id);   // keep the newest 14
+   for(const old of mine.slice(40))await browser.bookmarks.remove(old.id);   // keep the newest 40 (3.1.126: the automatic daily backup writes the same kind of bookmark)
    note='Saved to your bookmarks folder.';
   }catch(e){note='Bookmark backup failed ('+String(e.message||e)+').';}
   try{                                                                  // 2) the dated .json file in Downloads (kept as an extra copy)
@@ -377,7 +682,7 @@
   if(!entries.length)throw Error('The backup has no supported settings.');
   const n=siteTotal(settings);
   pending={entries,sites:n,trackedKeys:Array.isArray(trackedKeys)?trackedKeys:null};
-  $('confirmText').textContent='Restore the '+n+' site'+(n===1?'':'s')+' in this backup? Your current site list and settings will be replaced.';
+  $('confirmText').textContent='Restore the '+n+' site'+(n===1?'':'s')+' in this backup? A copy of your CURRENT settings is saved first (a bookmark ending in "before restore"), so nothing is lost.';
   $('confirmBox').hidden=false;
  };
  $('restoreButton').onclick=async()=>{
@@ -405,29 +710,72 @@
    /* Restore = the state the backup describes. A setting that this backup COVERS (it is in the backup's own trackedKeys list) but has no value in it (it did not
     * exist when the backup was made) is removed, so an obsolete value cannot survive. Only HIB's own tracked keys can ever be touched, and a backup without a
     * trackedKeys list (made by an older build, or a hand-made file) removes nothing: it only writes what it contains. */
-   const present=new Set(pending.entries.map(([k])=>k));
-   const absent=(pending.trackedKeys||[]).filter(k=>keys.includes(k)&&!present.has(k));
-   if(absent.length)await browser.storage.local.remove(absent);
-   await browser.storage.local.set(Object.fromEntries(pending.entries));
+   /* 3.1.127 SAFE RESTORE. (1) The current state is saved first as a bookmark "HIB settings <date> before restore" (it shows in the Restore list, so a restore can be undone).
+    * (2) MERGE (the box is ticked by default): nothing the current settings have is lost. Lists (enabled sites) are joined; maps (scan modes, image sites, card rules, layouts) keep every current entry
+    * and add the ones only the backup has; a single setting that exists now is kept. Untick the box for the old behaviour: the backup replaces everything. */
+   try{
+    const cur0=await browser.storage.local.get(keys);const safe0=Object.fromEntries(Object.entries(cur0).filter(([k])=>!sensitive.test(k)));
+    if(Object.keys(safe0).length){const d0=new Date(),p2=n=>String(n).padStart(2,'0');const st0=d0.getFullYear()+'-'+p2(d0.getMonth()+1)+'-'+p2(d0.getDate())+' '+p2(d0.getHours())+':'+p2(d0.getMinutes())+' before restore';
+     const rec0=JSON.stringify({format:'HIB-settings',schemaVersion:1,createdAt:d0.toISOString(),trackedKeys:keys,settings:safe0,auto:'before-restore'});
+     const url0=GZ+toB64(await gzipText(rec0));if(url0.length<=60000){const fid0=await currentFolderId(true);await browser.bookmarks.create({parentId:fid0,title:BK_PREFIX+st0,url:url0});}}
+   }catch(e){say('Could not save a copy of the current settings first ('+String(e.message||e)+'). Restore stopped.');return;}
+   const mergeMode=$('restoreMerge')&&$('restoreMerge').checked;
+   let writeEntries=pending.entries;
+   if(mergeMode){
+    const cur=await browser.storage.local.get(keys);
+    const isObj=v=>v&&typeof v==='object'&&!Array.isArray(v);
+    const idOf=x=>typeof x==='string'?x.toLowerCase():JSON.stringify(x);
+    writeEntries=pending.entries.map(([k,bv])=>{const cv=cur[k];
+     if(cv===undefined||cv===null)return [k,bv];
+     if(Array.isArray(cv)&&Array.isArray(bv)){const seen=new Set(cv.map(idOf));return [k,cv.concat(bv.filter(x=>!seen.has(idOf(x))))];}
+     if(isObj(cv)&&isObj(bv))return [k,{...bv,...cv}];
+     return [k,cv];});
+   }else{
+    const present=new Set(pending.entries.map(([k])=>k));
+    const absent=(pending.trackedKeys||[]).filter(k=>keys.includes(k)&&!present.has(k));
+    if(absent.length)await browser.storage.local.remove(absent);
+   }
+   await browser.storage.local.set(Object.fromEntries(writeEntries));
    const sites=pending.sites;pending=null;$('confirmBox').hidden=true;
-   say('Backup restored: '+sites+' site'+(sites===1?'':'s')+'. Reload open pages to use them.');
+   say('Backup '+(mergeMode?'merged':'restored')+': '+sites+' site'+(sites===1?'':'s')+' in the backup. A copy of the previous settings was saved first. Reload open pages to use them.');
   }catch(e){say('Restore failed: '+String(e.message||e));}
  };
  /* ===== END Save / Restore settings ===== */
 
  /* ---------- display sizes + preferred source (moved here from the old Settings page, which no longer exists) ---------- */
- const VIDEO_KEY='hibV210VideoDisplaySize';   // read by the player: {preset,width,height}
- const SOURCE_KEY='hibVideoPreferredSource';
- const presets=[['auto','Automatic (fit screen)'],['854x480','854 × 480'],['960x540','960 × 540'],['1024x576','1024 × 576'],['1280x720','1280 × 720'],['1366x768','1366 × 768 (laptop)'],['1536x864','1536 × 864 (laptop)'],['1600x900','1600 × 900'],['1920x1080','1920 × 1080'],['2560x1440','2560 × 1440'],['3840x2160','3840 × 2160'],['custom','Custom size…']];
+ const GALLERY_KEY='hibV210GalleryDisplaySize';
+  const VIDEO_KEY='hibV210VideoDisplaySize';   // read by the player: {preset,width,height}
+ const QUALITY_KEY='hibTestVideoQualityPreference';   // read by the player (hib101_player.js hibQualityLoad); the per-site map hibVideoQualityBySite wins over it
+ const presets=[['auto','Automatic (fit screen)'],['640x360','360p · 640 × 360'],['854x480','480p · 854 × 480'],['960x540','960 × 540 (qHD)'],['1024x576','1024 × 576'],['1280x720','720p (HD) · 1280 × 720'],['1366x768','1366 × 768 (laptop)'],['1536x864','1536 × 864 (laptop)'],['1600x900','1600 × 900'],['1920x1080','1080p (Full HD) · 1920 × 1080'],['2560x1440','2K (1440p) · 2560 × 1440'],['3840x2160','4K (2160p) · 3840 × 2160'],['custom','Custom size…']];
  const size=$('mediaSize');for(const [value,label] of presets){const o=document.createElement('option');o.value=value;o.textContent=label;size.append(o);}
+  const gallerySize=$('gallerySize');
+  for(const [value,label] of [...presets,['original','Original (natural image size)']]){
+   const option=document.createElement('option');
+   option.value=value;
+   option.textContent=label;
+   gallerySize.append(option);
+  }
 
- const prefs=await browser.storage.local.get([VIDEO_KEY,SOURCE_KEY,'hibGalleryDisplaySize']);
- $('gallerySize').value=['legacy','fit','original'].includes(prefs.hibGalleryDisplaySize)?prefs.hibGalleryDisplaySize:'legacy';
+ const prefs=await browser.storage.local.get([VIDEO_KEY,GALLERY_KEY,QUALITY_KEY,'hibGalleryDisplaySize']);
+ const savedGallery=prefs[GALLERY_KEY]&&typeof prefs[GALLERY_KEY]==='object'
+   ?prefs[GALLERY_KEY]:{};
+  const legacyGallery=prefs.hibGalleryDisplaySize;
+  gallerySize.value=presets.some(item=>item[0]===savedGallery.preset)
+   ?savedGallery.preset
+   :savedGallery.preset==='original'||legacyGallery==='original'
+    ?'original':'auto';
+  $('galleryCustomW').value=savedGallery.width||960;
+  $('galleryCustomH').value=savedGallery.height||540;
+  const showGalleryCustom=()=>{
+   $('galleryCustomRow').style.display=
+    gallerySize.value==='custom'?'flex':'none';
+  };
+  showGalleryCustom();
  const savedSize=prefs[VIDEO_KEY]&&typeof prefs[VIDEO_KEY]==='object'?prefs[VIDEO_KEY]:{};
  size.value=presets.some(x=>x[0]===savedSize.preset)?savedSize.preset:'auto';
  if(savedSize.width)$('customW').value=savedSize.width;if(savedSize.height)$('customH').value=savedSize.height;
  const showCustom=()=>{$('customRow').style.display=size.value==='custom'?'flex':'none';};showCustom();
- $('source').value=['auto','mp4','hls'].includes(prefs[SOURCE_KEY])?prefs[SOURCE_KEY]:'auto';
+ $('quality').value=['highest','auto','2160','1440','1080','720','480','360','240'].includes(prefs[QUALITY_KEY])?prefs[QUALITY_KEY]:'highest';
  // Saved as the player expects it. A custom size is checked (160-7680 x 90-4320); the player keeps the shape of the video inside it.
  async function saveVideoSize(){
   showCustom();
@@ -436,11 +784,35 @@
   await browser.storage.local.set({[VIDEO_KEY]:{preset:size.value,width:w,height:h}});
   say(size.value==='custom'?'Custom video size saved: '+w+' × '+h+'.':'Video size saved.');
  }
- $('gallerySize').onchange=async()=>{await browser.storage.local.set({hibGalleryDisplaySize:$('gallerySize').value});say('Gallery preference saved.');};
+ async function saveGallerySize(){
+   const preset=gallerySize.value;
+   const width=Number($('galleryCustomW').value);
+   const height=Number($('galleryCustomH').value);
+   if(preset==='custom'&&(
+    !Number.isInteger(width)||!Number.isInteger(height)||
+    width<160||width>7680||height<90||height>4320
+   )){
+    say('Gallery custom size must be 160–7680 × 90–4320.');
+    return;
+   }
+   await browser.storage.local.set({
+    [GALLERY_KEY]:{preset,width,height}
+   });
+   showGalleryCustom();
+   say('Gallery window size saved. Applies on next opening.');
+  }
+  gallerySize.onchange=saveGallerySize;
+  $('galleryCustomW').onchange=saveGallerySize;
+  $('galleryCustomH').onchange=saveGallerySize;
  size.onchange=saveVideoSize;$('customW').onchange=saveVideoSize;$('customH').onchange=saveVideoSize;
- $('source').onchange=async()=>{await browser.storage.local.set({[SOURCE_KEY]:$('source').value});say('Preferred source saved.');};
+ $('quality').onchange=async()=>{await browser.storage.local.set({[QUALITY_KEY]:$('quality').value});say('Preferred quality saved. It applies to the next video you open.');};
  $('resetSizes').onclick=async()=>{
-  $('gallerySize').value='legacy';size.value='auto';showCustom();
-  await browser.storage.local.set({hibGalleryDisplaySize:'legacy',[VIDEO_KEY]:{preset:'auto',width:1280,height:720}});say('Display sizes reset to defaults.');
+  gallerySize.value='auto';showGalleryCustom();
+   size.value='auto';showCustom();
+  await browser.storage.local.set({
+    hibGalleryDisplaySize:'legacy',
+    [GALLERY_KEY]:{preset:'auto',width:960,height:540},
+    [VIDEO_KEY]:{preset:'auto',width:1280,height:720}
+   });say('Display sizes reset to defaults.');
  };
 })();

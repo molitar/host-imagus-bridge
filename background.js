@@ -87,9 +87,141 @@ browser.runtime.onMessage.addListener((msg,sender)=>{
   if(media.protocol!=='https:'||ref.protocol!=='https:'||!tab.hostname)return Promise.resolve({ok:false});   // RC459: the referrer may be the embed's address on another site (saved with the card)
   const had=hib101MediaOriginHints.get(media.href);
   if(!had||Date.now()>had.until)hib101MediaOriginHints.set(media.href,{referrer:ref.href,until:Date.now()+30*60*1000,source:'verified-popup'});
+  if(msg.needsReferer===true&&/(^|\.)sankakucomplex\.com$|(^|\.)sankaku\.app$|(^|\.)idolcomplex\.com$/i.test(media.hostname)){const h=hib101MediaOriginHints.get(media.href);if(h){h.needsReferer=true;h.until=Date.now()+30*60*1000;}try{hibRefererSync();}catch(_){}}
   return Promise.resolve({ok:true});
  }catch(_){return Promise.resolve({ok:false});}
 });
+
+/* RC544: quality diagnostics only; never changes playback. */
+browser.runtime.onMessage.addListener(msg=>{
+ if(msg?.type!=='hib-rc544-hls-report')return undefined;
+ console.info('[HIB RC544 HLS QUALITY]',{
+  engine:msg.engine,
+  count:msg.count,
+  levels:msg.levels,
+  manifestHost:msg.manifestHost,
+  manifestPath:msg.manifestPath
+ });
+ return Promise.resolve({ok:true});
+});
+/* HIB 3.1.54 TEST: RESOLUTIONS FOUND BY THE SCAN. The scan keeps the candidate videos of ONE video (same duration, or sibling <source> files) with a resolution in their address; the HIB
+ * player asks for them (hib-kvs-variants) and shows its existing Resolution list. Generic by player type (a plain video with several files), never by site. Nothing is fetched here. */
+const hib3154Variants=new Map();
+const hib3154Key=u=>{try{const x=new URL(u);return x.origin+x.pathname.replace(/[\/]+$/,'')+x.search;}catch(_){return String(u||'');}};   /* 3.1.62: the query string is part of the page (view_video.php?viewkey=...) */
+browser.runtime.onMessage.addListener(msg=>{
+ if(msg?.type!=='hib-kvs-variants')return undefined;
+ const v=hib3154Variants.get(hib3154Key(msg.page));
+ if(!v||v.list.length<2||Date.now()-v.at>30*60*1000)return undefined;
+ return Promise.resolve({ok:true,variants:v.list});
+});
+
+/* HIB 3.1.62 TEST: qualities found in the PAGE'S OWN script variables (hib_3162_page_qualities.js). Kept in memory only, per page address; the HIB player's Resolution control asks for them
+ * through hib-kvs-variants. An HLS player gets the playlists, a plain-file player the files. Generic by player type, no site names. */
+const hibQRep=(ev,d)=>{try{(globalThis.rc386Trace=globalThis.rc386Trace||[]).push({e:'RC386_QPROBE_'+ev,d:d||{},t:Date.now()});if(globalThis.rc386Trace.length>300)globalThis.rc386Trace.shift();}catch(_){}};   /* 3.1.150: the probe's steps go into the Capture report */
+const hibQState=new Map();   /* page key -> what the quality-menu probe is doing (shown in the player's trace) */
+let hibQCreatingUntil=0;
+const hibQProbeWins=new Set();   /* windows kept open by the quality-menu probe: the retained-window closers leave them alone */
+const hib3162Pages=new Map();
+/* 3.1.147 PAGE QUALITY MENU PROBE (generic). Some players list their qualities only as buttons of their own menu ("720p", "480p", "360p") and fetch a separate playlist for each. When the scan ends on a page
+ * whose player has such a menu, the scan tab is kept for a few more seconds, each other quality is clicked in it, the playlist the page then requests is recorded, and the list is stored for the HIB
+ * player's Resolution control (the same store as the page-script lists). Nothing is clicked on a page without a menu of two or more "NNNp" entries. */
+const HIB_QITEMS="const re=/^(\\d{3,4})p$/;const all=[...document.querySelectorAll('button,[role=menuitem],[role=option],[role=menuitemradio],li')].filter(e=>re.test((e.textContent||'').trim()));const cb=[...document.querySelectorAll('button,[role=button]')].find(e=>/quality|resolution/i.test(e.getAttribute('aria-label')||'')&&re.test((e.textContent||'').trim()));const locked=e=>!!(e.disabled||e.getAttribute('aria-disabled')==='true'||e.querySelector('svg,img,[class*=lock],[class*=crown],[class*=premium],[class*=vip]'));const items=all.filter(e=>e!==cb&&!(cb&&cb.contains(e)));const okItems=items.filter(e=>!locked(e));const use=okItems.length?okItems:items;";
+const HIB_QDETECT="(()=>{"+HIB_QITEMS+"let cur=0;if(cb)cur=Number(re.exec(cb.textContent.trim())[1]);const labels=[];for(const e of use){const r=Number(re.exec(e.textContent.trim())[1]);if(!labels.includes(r))labels.push(r);}return {current:cur,labels:labels.sort((a,b)=>b-a),locked:items.filter(e=>!use.includes(e)).map(e=>e.textContent.trim())};})()";
+const HIB_QCLICK=res=>"(()=>{"+HIB_QITEMS+"const want='"+Number(res)+"p';const c=use.filter(e=>(e.textContent||'').trim()===want);if(!c.length)return 'none';c[0].click();return 'clicked';})()";
+/* 3.1.148: what is really DECODED proves which quality plays (from the old 3.1.98 probe): the longest video of the page with a picture */
+const HIB_QSIZE="(()=>{const vs=[...document.querySelectorAll('video')].map(v=>({w:v.videoWidth||0,h:v.videoHeight||0,d:v.duration||0})).filter(x=>x.h>0).sort((x,y)=>y.d-x.d);return vs[0]||null;})()";
+async function hibQualityProbe(o){
+ const {tab,popupId,isTab,target,nets,listener}=o;
+ try{
+  const first=[...nets][0];const list=[];const qk=hib3154Key(target.href);
+  let info=null;for(let k=0;k<225&&!info;k++){const det=await browser.tabs.executeScript(tab,{code:HIB_QDETECT}).catch(()=>null);const qi=det&&det[0];if(qi&&qi.current&&Array.isArray(qi.labels)&&qi.labels.length>=2)info=qi;else await new Promise(r=>setTimeout(r,200));}
+  hibQRep('MENU',{info:info||null});if(!info){hibQState.set(qk,{state:'no-menu',at:Date.now()});throw new Error('no quality menu found on the page');}
+  hibQState.set(qk,{state:'probing',labels:info.labels,current:info.current,at:Date.now()});
+  if(first&&info.current)list.push({url:first,res:info.current,format:'hls'});
+  const wait=async(base,ms)=>{const t0=Date.now();while(Date.now()-t0<ms){for(const u of nets)if(!base.has(u))return u;await new Promise(r=>setTimeout(r,150));}return null;};
+  for(const res of info.labels){
+   if(res===info.current)continue;
+   const base=new Set(nets);
+   const ok=await browser.tabs.executeScript(tab,{code:HIB_QCLICK(res)}).catch(()=>null);
+   if(!ok||ok[0]!=='clicked')continue;
+   const u=await wait(base,res>info.current?1200:5000);
+   let verified=false,decoded='';
+   if(u){const tol=Math.max(12,res*0.08),t1=Date.now();while(Date.now()-t1<22000){const rs=await browser.tabs.executeScript(tab,{code:HIB_QSIZE}).catch(()=>null);const sz=Array.isArray(rs)?rs[0]:null;if(sz){decoded=sz.w+'x'+sz.h;if(Math.abs(sz.h-res)<=tol||Math.abs(Math.round(sz.w*9/16)-res)<=tol){verified=true;break;}}await new Promise(r=>setTimeout(r,250));}}
+   hibQRep('PROBED',{res,got:!!u,verified,decoded});console.info('[HIB 3.1.148]',{status:'QUALITY_PROBED',res,got:!!u,verified,decoded});hibQState.set(qk,{state:'probing',labels:info.labels,current:info.current,done:res,got:!!u,verified,decoded,at:Date.now()});
+   if(u&&verified){list.push({url:u,res,format:'hls'});
+    if(list.length>=2){const part=list.slice().sort((a,b)=>b.res-a.res);hib3162Pages.set(qk,{list:part,at:Date.now()});try{browser.runtime.sendMessage({type:'hib-3105-page-qualities-ready',key:qk}).catch(()=>{});}catch(_){}}}
+  }
+  hibQRep('FINISHED',{found:list.map(e=>e.res)});hibQState.set(qk,list.length>=2?{state:'finished',found:list.map(e=>e.res),at:Date.now()}:{state:'failed',found:list.map(e=>e.res),at:Date.now()-110000});   /* a failed probe may be tried again after 10 s */
+  if(list.length>=2){list.sort((a,b)=>b.res-a.res);hib3162Pages.set(qk,{list,at:Date.now()});try{browser.runtime.sendMessage({type:'hib-3105-page-qualities-ready',key:qk}).catch(()=>{});}catch(_){}console.info('[HIB 3.1.147]',{status:'QUALITY_LIST_KEPT',resolutions:list.map(e=>e.res)});}
+ }catch(e){}
+ try{if(listener)browser.webRequest.onBeforeRequest.removeListener(listener);}catch(_){}
+ try{hibScanProbes.delete(tab);}catch(_){}
+ try{if(popupId!=null){hibQProbeWins.delete(popupId);hibRc276Windows.delete(popupId);}}catch(_){}
+ try{if(isTab)await browser.tabs.remove(tab);else if(popupId!=null)await browser.windows.remove(popupId);}catch(_){}
+}
+
+/* 3.1.149 ON-DEMAND QUALITY PROBE. The HIB player asks for it (message hib-quality-probe) when it plays a single-rendition HLS stream and has no quality list: it does not depend on how or when
+ * the stream was scanned (hover scan, right click, known source). One hidden, muted, unfocused window loads the page, the playlist the page asks for is noted, then the same menu probe as
+ * above runs in it (click each quality, check the decoded size). One probe per page at a time; a page without a quality menu is remembered for 30 minutes and not tried again. */
+const hibQOnDemand=new Set();
+browser.runtime.onMessage.addListener(msg=>{
+ if(msg?.type!=='hib-quality-probe')return undefined;
+ (async()=>{
+  let win=null,reg=null,listener=null;const qk=hib3154Key(msg.page);
+  try{
+   const target=new URL(msg.page);if(target.protocol!=='https:')return;if(/[.](?:mp4|m4v|mkv|webm|mov|m3u8|mpd|ts)$/i.test(target.pathname))return;
+   const have=hib3162Pages.get(qk);if(have&&have.list.length>=2&&Date.now()-have.at<30*60*1000)return;
+   const st=hibQState.get(qk);if(st&&Date.now()-st.at<(st.state==='no-menu'||st.state==='finished'?30*60*1000:120000))return;
+   if(hibQOnDemand.has(qk))return;hibQOnDemand.add(qk);hibQRep('ASKED',{page:target.pathname.slice(-30)});
+   hibQState.set(qk,{state:'loading',at:Date.now()});
+   const prev=await browser.windows.getLastFocused().catch(()=>null);
+   hibQCreatingUntil=Date.now()+4000;
+   win=await browser.windows.create({url:target.href,type:'popup',width:560,height:360,focused:false});hibQProbeWins.add(win.id);hibQCreatingUntil=0;{const wid=win.id;setTimeout(()=>{browser.windows.remove(wid).catch(()=>{});hibQProbeWins.delete(wid);},90000);}   /* 3.1.155: a probe window never outlives 90 s */hibQRep('WINDOW',{id:win.id});
+   const tab=win.tabs&&win.tabs[0]&&win.tabs[0].id;if(!Number.isInteger(tab))throw new Error('no tab');
+   hibScanProbes.add(tab);
+   try{await browser.tabs.update(tab,{muted:true});}catch(_){}
+   const raise=async()=>{if(prev&&prev.id!=null)await browser.windows.update(prev.id,{focused:true}).catch(()=>{});};raise();setTimeout(raise,250);setTimeout(raise,900);
+   try{reg=await browser.contentScripts.register({matches:['<all_urls>'],allFrames:true,matchAboutBlank:true,runAt:'document_start',js:[{file:'scan_guard.js'}]});}catch(_){}
+   const nets=new Set();
+   listener=d=>{if(d.tabId!==tab)return;try{const u=new URL(d.url);const p=u.pathname.toLowerCase();if(/^https?:$/.test(u.protocol)&&(p.endsWith('.m3u8')||p.endsWith('.mpd')||(p.startsWith('/hls/')&&(u.hostname===target.hostname||u.hostname.endsWith('.'+target.hostname)))))nets.add(u.href);}catch(_){}};
+   browser.webRequest.onBeforeRequest.addListener(listener,{urls:['<all_urls>']});
+   const t0=Date.now();while(!nets.size&&Date.now()-t0<60000)await new Promise(r=>setTimeout(r,100));
+   if(!nets.size)throw new Error('the page did not start a video within 60 s');
+   hibQRep('PLAYLIST_SEEN',{ms:Date.now()-t0});const l=listener;listener=null;const w=win;win=null;
+   await hibQualityProbe({tab,popupId:w.id,isTab:false,target,nets,listener:l});   /* closes the window itself */
+  }catch(e){hibQRep('FAILED',{error:String(e).slice(0,100)});console.info('[HIB 3.1.149]',{status:'ON_DEMAND_PROBE_FAILED',error:String(e).slice(0,80)});const cs=hibQState.get(qk);if(!cs||cs.state==='loading'||cs.state==='probing')hibQState.set(qk,{state:'failed',why:String(e).slice(0,80),at:Date.now()-110000});}
+  finally{hibQOnDemand.delete(qk);try{if(win)hibQProbeWins.delete(win.id);}catch(_){}try{if(listener)browser.webRequest.onBeforeRequest.removeListener(listener);}catch(_){}try{if(reg)await reg.unregister();}catch(_){}try{if(win)await browser.windows.remove(win.id);}catch(_){}}
+ })();
+ return Promise.resolve({ok:true});
+});
+const HIB3163_FINDER="(()=>{\nconst NODES={n:0},DEADLINE=Date.now()+120;/* 3.1.142: one shared budget (nodes and 120 ms) for the whole read: walking every page global froze heavy pages */\nconst HEIGHTS=[144,240,320,360,480,540,576,720,1080,1440,2160,4320];\n const urlOf=o=>{for(const k of ['videoUrl','url','file','src']){let v;try{v=o[k];}catch(_){}if(typeof v==='string'&&v)return v;}return '';};\n const heightOf=(o,u)=>{\n  let q;for(const k of ['quality','height','res','label']){try{q=o[k];}catch(_){}if(q!==undefined&&q!==null&&typeof q!=='object')break;q=undefined;}\n  let h=Number(String(q===undefined?'':q).match(/(\\d{3,4})/)?.[1]||0);\n  if(!h){h=Number(/(?:^|[/_-])(\\d{3,4})[pP]?_/.exec(u)?.[1]||0);}\n  return HEIGHTS.includes(h)?h:0;\n };\n const entry=o=>{\n  if(!o||typeof o!=='object')return null;\n  const raw=urlOf(o);if(!raw)return null;\n  let u;try{u=new URL(raw.split(String.fromCharCode(92)+'/').join('/'),location.href);}catch(_){return null;}\n  if(u.protocol!=='https:')return null;\n  const h=heightOf(o,u.pathname);if(!h)return null;\n  const ext=(/[.](m3u8|mpd|mp4|webm|m4v)$/i.exec(u.pathname)||[])[1];\n  if(!ext)return null;\n  return {url:u.href,res:h,format:ext.toLowerCase()==='m3u8'?'hls':ext.toLowerCase()==='mpd'?'dash':'file'};\n };\n const find=(root)=>{\n  const seen=new WeakSet(),found=new Map();\n  const walk=(v,d)=>{\n   if(NODES.n++>14000||Date.now()>DEADLINE||d>8||!v||typeof v!=='object')return;\n   try{if(seen.has(v))return;seen.add(v);}catch(_){return;}\n   if(Array.isArray(v)||(typeof v.length==='number'&&v.length>1&&v.length<64)){\n    const list=[];for(let i=0;i<v.length;i++){const e=entry(v[i]);if(e)list.push(e);}\n    if(list.length>=2||list.length===1&&false){for(const e of list){const k=e.format+'|'+e.res;if(!found.has(k))found.set(k,e);}}\n   }\n   let keys=[];try{keys=Object.keys(v);}catch(_){return;}\n   for(const k of keys.slice(0,80)){let c;try{c=v[k];}catch(_){continue;}if(c&&typeof c==='object')walk(c,d+1);}\n  };\n  walk(root,0);\n  return [...found.values()];\n };\n const topKeys=()=>{\n  let w=null;try{w=window.wrappedJSObject||window;}catch(_){w=window;}\n  const out=[];let names=[];try{names=Object.getOwnPropertyNames(w);}catch(_){}\n  for(const n of names.slice(0,4000)){\n   if(/^(?:window|document|self|top|parent|frames|location|history|navigator|screen|performance|localStorage|sessionStorage|indexedDB|caches|console|chrome|browser|crypto|customElements|visualViewport|speechSynthesis|webkit.*)$/.test(n))continue;\n   let v;try{v=w[n];}catch(_){continue;}\n   if(v&&typeof v==='object')out.push(v);\n  }\n  return out;\n };\n \n const all=new Map();\n for(const root of topKeys())for(const e of find(root)){const k=e.format+'|'+e.res;if(!all.has(k))all.set(k,e);}\n return {href:location.href,list:[...all.values()].sort((x,y)=>y.res-x.res)};\n})()";
+browser.runtime.onMessage.addListener(msg=>{
+ if(msg?.type!=='hib-3162-page-qualities')return undefined;
+ try{
+  const list=(Array.isArray(msg.list)?msg.list:[]).filter(e=>e&&typeof e.url==='string'&&/^https:/i.test(e.url)&&Number.isInteger(e.res)&&/^(?:hls|dash|file)$/.test(e.format)).slice(0,24).map(e=>({url:e.url,res:e.res,format:e.format}));
+  if(list.length>=2){hib3162Pages.set(hib3154Key(msg.page),{list,at:Date.now()});while(hib3162Pages.size>40)hib3162Pages.delete(hib3162Pages.keys().next().value);}
+ }catch(_){}
+ return Promise.resolve({ok:true});
+});
+browser.runtime.onMessage.addListener(msg=>{
+ if(msg?.type!=='hib-kvs-variants')return undefined;
+ const pq=hib3162Pages.get(hib3154Key(msg.page));
+ if((!pq||Date.now()-pq.at>30*60*1000)&&msg.hls===true){const qs=hibQState.get(hib3154Key(msg.page));if(qs&&Date.now()-qs.at<120000)return Promise.resolve({ok:true,variants:[],masters:[],dbg:{qualityProbe:qs}});}
+ if(!pq||Date.now()-pq.at>30*60*1000)return undefined;
+ const want=msg.hls===true?'hls':'file';
+ const list=pq.list.filter(e=>e.format===want).map(e=>({url:e.url,label:e.res+'p',res:e.res}));
+ if(list.length<2)return undefined;
+ return Promise.resolve({ok:true,variants:list,dbg:{source:'page-script',format:want,count:list.length}});
+});
+
+/* 3.1.161 diagnostic read: the page-quality-menu probe's state for one page (hibQState) + whatever list it already found (hib3162Pages), for the
+ * "Report a problem" capture (tools.js) - explains "it never found the other resolutions" without needing to reproduce it live. Read-only, nothing stored. */
+browser.runtime.onMessage.addListener(msg=>{
+ if(msg?.type!=='hib-rc161-quality-probe-state')return undefined;
+ const qk=hib3154Key(msg.page);
+ return Promise.resolve({ok:true,state:hibQState.get(qk)||null,found:(hib3162Pages.get(qk)||null)&&{list:hib3162Pages.get(qk).list,ageMs:Date.now()-hib3162Pages.get(qk).at}});
+});
+
 /* 3.0.1: the resolution list of a KVS player page (video_url / video_alt_url / video_alt_url2 + the _text labels). Fetched fresh when the HIB player opens, because the
  * addresses carry short-lived tokens. Read-only: only an https page, 12 s limit, nothing stored. */
 browser.runtime.onMessage.addListener((msg,sender)=>{
@@ -101,16 +233,135 @@ browser.runtime.onMessage.addListener((msg,sender)=>{
    const r=await fetch(page.href,{credentials:'include',cache:'no-store',signal:ctl.signal});clearTimeout(tm);
    const html=(await r.text()).slice(0,1500000).split(String.fromCharCode(92)+'/').join('/');
    const out=[],seen=new Set();
+
+    /* RC543: SpankBang direct MP4 alternatives.
+     * Reuse the existing hibRes selector and source-switching logic.
+     * Never manufacture resolution URLs or offer empty qualities. */
+    if(/(^|\.)spankbang\.com$/i.test(page.hostname)
+       && /^\/[a-z0-9]+\/video\//i.test(page.pathname)){
+      const at=html.search(/\bstream_data\s*=\s*\{/);
+      if(at<0)return {ok:true,variants:[]};
+
+      const block=html.slice(at,at+16000);
+      const rx=/['"](\d{3,4})p['"]\s*:\s*\[\s*['"](https:\/\/[^'"]+)['"]/g;
+      let match;
+
+      while((match=rx.exec(block))&&out.length<8){
+        const res=Number(match[1]);
+        if(![240,320,360,480,720,1080,1440,2160].includes(res))
+          continue;
+
+        let media;
+        try{
+          media=new URL(match[2].replace(/&amp;/g,'&'));
+        }catch(_){continue;}
+
+        if(media.protocol!=='https:'
+           || !/\.(?:mp4|m4v|webm|mov|mkv)$/i.test(media.pathname)
+           || seen.has(media.href))
+          continue;
+
+        seen.add(media.href);
+        out.push({url:media.href,label:res+'p',res});
+      }
+
+      out.sort((a,b)=>b.res-a.res);
+
+      console.info('[HIB RC543]',{
+        status:'SPANKBANG_QUALITY_VARIANTS',
+        count:out.length,
+        qualities:out.map(v=>v.label)
+      });
+
+      return {ok:true,variants:out};
+    }
+
    const re=/video_((?:alt_)?url[0-9]*):\s*'(https?:[^']+)'/g;let m;
    while((m=re.exec(html))){
     const url=m[2];if(seen.has(url))continue;seen.add(url);
+    /* HIB394_KVS_URL_NOT_MEDIA: a KVS-style page's primary video_url entry can be the page's OWN address (a
+     * share/canonical link, not a file) rather than a media source; video_alt_url/video_alt_url2 are the real
+     * files. Blindly offering every video_(alt_)?url match as a playable quality (nhentai34 -> rule34video.com,
+     * 2026-12-11) put the page's own URL in the Resolution list, which the player then tried to play as a video
+     * and failed. Generic guard, no site names: an entry must look like an actual media address - a recognized
+     * video extension, or at least not be the page being scanned itself. */
+    try{const uu=new URL(url);if(uu.href===page.href||(!/\.(?:mp4|m4v|webm|mov|mkv|m3u8)\/?(?:[?#]|$)/i.test(uu.pathname)&&uu.pathname.replace(/\/$/,'')===page.pathname.replace(/\/$/,'')))continue;}catch(_){continue;}
     const lm=new RegExp('video_'+m[1]+'_text:\\s*\'([^\']*)\'').exec(html);
     const label=lm?lm[1].trim():'';
     const rn=/([0-9]{3,4})p?/.exec(label)||/_([0-9]{3,4})p?[.]mp4/.exec(url);
     out.push({url,label,res:rn?Number(rn[1]):0});
    }
+   /* 3.1.122 (from 3.1.55): JS-CONFIGURED PLAYER QUALITY LIST (generic by player type, no site names). Many players write their qualities into the page as a list of small objects, each with a
+    * quality / height and an address (videoUrl, url, file, src); some put only ONE entry flagged "remote" that points at a JSON list of the same objects. Direct video files
+    * (mp4 / webm / m4v, https) are offered to the player's Resolution list. A remote list is fetched once, only from the page's own host. Nothing is stored. */
+   let hib3159Masters=[];
+   const hib3157Dbg={htmlLen:html.length,mediaDefs:/mediaDefinitions/i.test(html),status:r.status,finalHost:(()=>{try{return new URL(r.url).hostname;}catch(_){return '';}})()};
+   if(out.length<2){
+    try{
+     const hibHeights=[144,240,320,360,480,540,576,720,1080,1440,2160,4320];
+     const hibPick=o=>{
+      if(!o||typeof o!=='object')return null;
+      const q=o.quality!==undefined?o.quality:(o.height!==undefined?o.height:(o.res!==undefined?o.res:o.label));
+      const hq=Number(String(Array.isArray(q)?'':q).match(/(\d{3,4})/)?.[1]||0);
+      const u=o.videoUrl||o.url||o.file||o.src;
+      return {hq,u:typeof u==='string'?u:'',remote:o.remote===true||o.remote==='true'};
+     };
+     const hibCollect=(text,add)=>{
+      let n=0;
+      for(const m of text.matchAll(/\{[^{}]{15,700}\}/g)){
+       if(++n>1500)break;
+       let o;try{o=JSON.parse(m[0]);}catch(_){continue;}
+       const x=hibPick(o);if(x&&x.u)add(x);
+      }
+     };
+     const hibExt=msg.hls===true?/[.](?:mp4|webm|m4v|m3u8)$/i:/[.](?:mp4|webm|m4v)$/i;   /* 3.1.58: an HLS player is offered playlists too */
+     const direct=new Map(),remotes=[];
+     const addX=x=>{
+      let u;try{u=new URL(x.u,page.href);}catch(_){return;}
+      if(u.protocol!=='https:')return;
+      if(x.remote||(!hibExt.test(u.pathname)&&/media|json|quality|video/i.test(u.pathname))){if(x.remote&&u.hostname===page.hostname&&remotes.length<2)remotes.push(u.href);return;}
+      if(!hibExt.test(u.pathname)||!hibHeights.includes(x.hq)||direct.has(x.hq))return;
+      direct.set(x.hq,{url:u.href,label:x.hq+'p',res:x.hq});
+     };
+     hibCollect(html,addX);
+     hib3157Dbg.directFromPage=direct.size;hib3157Dbg.remotes=remotes.length;
+     /* HIB 3.1.58/59: an HLS player may be on ONE rendition playlist (v1-a1.m3u8) while the page declares a MASTER playlist for all qualities. Up to 4 declared .m3u8 addresses are read; those
+      * that really are master playlists (two or more EXT-X-STREAM-INF lines) are returned, so the player can load the master and use its own quality control. Page host or any https CDN, read only. */
+     if(msg.hls===true){
+      const m3=new Set();
+      hibCollect(html,x=>{try{const u=new URL(x.u,page.href);if(u.protocol==='https:'&&/[.]m3u8$/i.test(u.pathname))m3.add(u.href);}catch(_){}});
+      hib3157Dbg.m3u8Declared=m3.size;
+      let tried=0;
+      for(const href of m3){
+       if(tried++>=4)break;
+       try{
+        const c3=new AbortController();const t3=setTimeout(()=>c3.abort(),6000);
+        const r3=await fetch(href,{credentials:'include',cache:'no-store',signal:c3.signal});clearTimeout(t3);
+        const tx=(await r3.text()).slice(0,200000);
+        const n=(tx.match(/#EXT-X-STREAM-INF/g)||[]).length;
+        if(n>=2)hib3159Masters.push(href);
+       }catch(_){}
+      }
+      hib3157Dbg.masters=hib3159Masters.length;
+     }
+     if(direct.size<2&&remotes.length){
+      try{
+       const ctl2=new AbortController();const tm2=setTimeout(()=>ctl2.abort(),8000);
+       const rr=await fetch(remotes[0],{credentials:'include',cache:'no-store',signal:ctl2.signal});clearTimeout(tm2);
+       const txt=(await rr.text()).slice(0,400000).split(String.fromCharCode(92)+'/').join('/');
+       hib3157Dbg.remoteStatus=rr.status;hib3157Dbg.remoteLen=txt.length;hib3157Dbg.remoteStart=txt.slice(0,60).replace(/https?:[^"']*/g,'URL');
+       try{const j=JSON.parse(txt);if(Array.isArray(j))for(const o of j){const x=hibPick(o);if(x&&x.u)addX(x);}}catch(_){hibCollect(txt,addX);}
+       hib3157Dbg.directAfterRemote=direct.size;
+      }catch(e2){hib3157Dbg.remoteError=String(e2).slice(0,80);}
+     }
+     if(direct.size>=2){
+      for(const v of [...direct.values()].sort((a,b)=>b.res-a.res))out.push(v);
+      console.info('[HIB 3.1.55]',{status:'PAGE_CONFIG_QUALITIES',count:out.length,labels:out.map(v=>v.label),remoteUsed:remotes.length>0&&true});
+     }else console.info('[HIB 3.1.55]',{status:'PAGE_CONFIG_QUALITIES_NONE',direct:direct.size,remoteFound:remotes.length});
+    }catch(e){console.info('[HIB 3.1.55]',{status:'PAGE_CONFIG_QUALITIES_ERROR',error:String(e)});}
+   }
    out.sort((a,b)=>b.res-a.res);
-   return {ok:true,variants:out.slice(0,8)};
+   return {ok:true,variants:out.slice(0,8),masters:hib3159Masters,dbg:hib3157Dbg};
   }catch(e){return {ok:false,error:String(e)};}
  })();
 });
@@ -754,16 +1005,18 @@ async function hibRc133StoreVerifiedRule(target,engine,format){
 }
 /* RC297: does an observed video candidate look like an advertisement rather than the episode?
  * Small player, a standard ad size in its address, or a known ad network. */
-function hibRc297LooksLikeAd(h){
+function hibRc297LooksLikeAd(h,allowVerifiedSingleShort=false){
  try{
   // RC447: the scan popup is small (560x360), so a real player can render only ~419x209 (xanimeporn): that is 87,571 px^2 and was dropped as an "ad"
   // by the old 120,000 px^2 floor, although the video played. The floor is 80,000 now (a 300x250 banner ad is 75,000 and is still caught).
-  if(h.w>0&&h.h>0&&(h.w<200||h.h<120||h.w*h.h<80000))return true;
+  /* 3.1.119 (from 3.1.51): a video of a minute or longer that has really advanced is not a banner, however small its box is (Sankaku squeezes its player to about 478x98 inside the scan window; the real 15 min episode was dropped as an ad). */
+  const hibLongPlayed=h.maxDuration>=60&&h.maxAdvance>=1&&h.maxMediaTime>=1;
+  if(!allowVerifiedSingleShort&&!hibLongPlayed&&h.w>0&&h.h>0&&(h.w<200||h.h<120||h.w*h.h<80000))return true;
   // RC346: an episode is longer than a minute; a clip whose duration is known and shorter is an ad
   // RC448: a known duration under a minute is suspicious (ads are short) -> it was held back for 20 s. nhentai34.com's rule34video embeds are SHORT CLIPS that start
   // playing at once in a big player (513x289): they waited the full 20 s (24 s per hover, the "spins forever" complaint). A video that fills the player area
   // (>= 80,000 px^2; banner ads are 300x250 = 75,000) and whose address is not ad-like is accepted after 5 s instead of 20 s.
-  if(h.kind!=='hlsManifest'&&h.kind!=='configSource'&&h.maxDuration>0&&h.maxDuration<60&&Date.now()-(h.seenAtWall||0)<((h.w*h.h>=80000)?5000:20000))return true; // still short after the grace period with nothing longer: a genuinely short episode
+  if(!allowVerifiedSingleShort&&h.kind!=='hlsManifest'&&h.kind!=='configSource'&&h.maxDuration>0&&h.maxDuration<60&&Date.now()-(h.seenAtWall||0)<((h.w*h.h>=80000)?5000:20000))return true; // still short after the grace period with nothing longer: a genuinely short episode
   const hay=(String(h.url||'')+' '+String(h.frame||'')).toLowerCase();
   if(/(?:^|[^0-9])(?:300x250|728x90|160x600|300x600|320x50|970x250|468x60|360x70|300x100)(?:[^0-9]|$)/.test(hay))return true;
   if(/(?:adshow|adserver|doubleclick|googlesyndication|imasdk|exoclick|trafficjunky|juicyads|jads[.]co|emberglade|storagexhd|sadbaguette|greentrafsa|trackwilltrk|popunder|preroll|syndication|banner|mmcdn|roomad|chaturbate|bkcdn|bxcdn|sacdnssedge|havenclick|flixcdn|realsrv|tsyndicate|clickadu|adsterra|propeller|popcash|livejasmin|stripcdn)/.test(hay))return true;
@@ -815,6 +1068,16 @@ async function hibRc297RangeOk(url){
  }catch(_){return false;}
 }
 
+/* 3.1.115: one tiny range request that answers from the response HEADERS only (no video data is waited for): is this address a real video file, and how big is it? */
+async function hibFastProbe(url){
+ try{const c=new AbortController();const to=setTimeout(()=>c.abort(),2500);
+  const r=await fetch(url,{headers:{Range:'bytes=0-0'},cache:'no-store',signal:c.signal});clearTimeout(to);
+  const ct=(r.headers.get('content-type')||'').toLowerCase();const cr=/[/](\d+)$/.exec(r.headers.get('content-range')||'');
+  const total=cr?Number(cr[1]):Number(r.headers.get('content-length')||0);try{if(r.body)r.body.cancel();}catch(_){}
+  return {ok:(r.status===206||r.status===200)&&/^video[/]|octet-stream/.test(ct)&&total>=4000000,total,status:r.status,ct:ct.slice(0,30)};
+ }catch(_){return {ok:false,total:0,status:0,ct:''};}
+}
+
 const hibRc133ResolveMedia=(msg,sender)=>{
  if(msg?.type!=='hib-test-global-rendered-media')return undefined;
  const owner=sender?.tab?.id;
@@ -833,10 +1096,10 @@ const hibRc133ResolveMedia=(msg,sender)=>{
   // RC105: only observe VTT URLs for the short-lived discovery popup tab.
   const popupVtt={urls:new Set()};
   const popupFonts=new Set();   // font files the episode page loads itself (ASS subtitles may name them)
-  let popupVttListener=null,popupFontListener=null;let hibPopListener=null,hibStrayUpd=null,hibStrayAct=null,hibGuardReg=null,hibGuardProbe=null;
+  let hibQKeep=false;let popupVttListener=null,popupFontListener=null;let hibPopWin=null,hibPopListener=null,hibStrayUpd=null,hibStrayAct=null,hibGuardReg=null,hibGuardProbe=null;
   // RC295: MSE players play from a blob: URL and the real playlist is often missing from the page's
   // resource-timing list (buffer full / worker requests). Watch the discovery tab's network requests instead.
-  let popupManifestListener=null;const popupNetManifests=new Set();let popupMediaListener=null;const popupNetMedia=new Set();
+  let popupManifestListener=null,popupManifestHdrListener=null;const popupNetManifests=new Set();let popupMediaListener=null;const popupNetMedia=new Set();
   const observedOrigins=new Set([target.origin]);
   const history=new Map(), errors=new Set();let last={}, diagnosticSnapshots=[], tick=0;
   // RC126: referenced after the polling loop as well as within it.
@@ -854,7 +1117,9 @@ const hibRc133ResolveMedia=(msg,sender)=>{
    hibBlankStart=!msg.rc133Popup;
    // The scan window keeps this size for its whole life (never grown over the browser): wide enough for a player to lay out at >=200x110.
    // Placed fully INSIDE the browser window, 30 px in from its upper-left, so no edge shows outside the browser.
-   const hibSmall=hibGeo?{width:Math.min(560,hibGeo.w-60),height:Math.min(360,hibGeo.h-60),left:hibGeo.l+30,top:hibGeo.t+30}:{width:560,height:360};
+   /* 3.1.114: the scan window is 640 x 480 (was 560 x 360): a site's player was partly outside the window and some players wait until the video is really in view; the old 3.1.112 took the auto scan from 13-17 s to about 7 s. Still inside the browser window. */
+   const HIB_SCAN_W=560,HIB_SCAN_H=360;   // 3.1.117: back to the 3.1.113 window size (640 x 480 in 3.1.114 broke scans in the user's browser)
+   const hibSmall=hibGeo?{width:Math.min(HIB_SCAN_W,hibGeo.w-60),height:Math.min(HIB_SCAN_H,hibGeo.h-60),left:hibGeo.l+30,top:hibGeo.t+30}:{width:HIB_SCAN_W,height:HIB_SCAN_H};
    // The scan window opens in the SAME container as the tab the card is in: container / proxy / VPN extensions route a site to its container,
    // and a tab opened in another one is closed and reopened by them as a new focused tab.
    let hibPrevFocus=null;
@@ -899,11 +1164,15 @@ const hibRc133ResolveMedia=(msg,sender)=>{
     }
    };
    browser.tabs.onCreated.addListener(hibPopListener);
+   /* 3.1.115: a site that answers the scan's click with a login / advert POP-UP WINDOW (xanimeporn: Patreon login) is closed at once. Only a window of type popup that appears while the scan is running and is not the scan window itself. */
+   hibPopWin=w=>{if(!popup||w.id===popup.id||w.type!=='popup')return;if(Date.now()<hibQCreatingUntil||hibQProbeWins.has(w.id))return;   /* 3.1.150: not the window of the quality probe */
+    console.info('[HIB RC346]',{status:'AD_WINDOW_CLOSED',type:w.type});browser.windows.remove(w.id).catch(()=>{});};
+   try{browser.windows.onCreated.addListener(hibPopWin);}catch(_){}
    const hibIsEpisode=u=>{try{const x=new URL(u),t=new URL(target.href);const np=q=>q.pathname.replace(/[/]+$/,'');return x.origin===t.origin&&np(x)===np(t)&&x.search===t.search;}catch(_){return false;}};
    const hibKillStray=(tabId,why)=>{console.info('[HIB RC346]',{status:'STRAY_EPISODE_TAB_CLOSED',why});browser.tabs.remove(tabId).catch(()=>{});
    };
-   hibStrayUpd=(tabId,change,tab)=>{if(tabId===probe||!change.url||tabId===priorTab)return;if(popup&&tab.windowId===popup.id)return;if(hibIsEpisode(change.url))hibKillStray(tabId,'updated');};
-   hibStrayAct=a=>{if(a.tabId===probe||a.tabId===priorTab)return;browser.tabs.get(a.tabId).then(t=>{if(popup&&t.windowId===popup.id)return;if(hibIsEpisode(t.url||''))hibKillStray(a.tabId,'activated');}).catch(()=>{});};
+   hibStrayUpd=(tabId,change,tab)=>{if(tabId===probe||!change.url||tabId===priorTab||hibScanProbes.has(tabId))return;if(popup&&tab.windowId===popup.id)return;if(hibIsEpisode(change.url))hibKillStray(tabId,'updated');};
+   hibStrayAct=a=>{if(a.tabId===probe||a.tabId===priorTab||hibScanProbes.has(a.tabId))return;browser.tabs.get(a.tabId).then(t=>{if(popup&&t.windowId===popup.id)return;if(hibIsEpisode(t.url||''))hibKillStray(a.tabId,'activated');}).catch(()=>{});};
    browser.tabs.onUpdated.addListener(hibStrayUpd);browser.tabs.onActivated.addListener(hibStrayAct);
    popupVttListener=details=>{
     if(details.tabId!==probe)return;
@@ -923,6 +1192,16 @@ const hibRc133ResolveMedia=(msg,sender)=>{
      if(/^https?:$/.test(u.protocol)&&(p.endsWith('.m3u8')||p.endsWith('.mpd')||(p.startsWith('/hls/')&&(u.hostname===target.hostname||u.hostname.endsWith('.'+target.hostname))))){if(!popupNetManifests.has(u.href))console.info('[HIB RC295]',{status:'NET_MANIFEST_SEEN',host:u.hostname,path:u.pathname.slice(0,80)});popupNetManifests.add(u.href);}}catch(_){}
    };
    browser.webRequest.onBeforeRequest.addListener(popupManifestListener,{urls:['<all_urls>']});
+   /* 3.1.386: HLS / DASH playlists whose address has no .m3u8 / .mpd ending (an opaque or encoded path such as /m/<base64>?token,
+      played by hls.js / dash.js from a blob: URL) are recognised by the response's media type instead of the file name. */
+   popupManifestHdrListener=details=>{
+    if(details.tabId!==probe||!(details.statusCode>=200&&details.statusCode<300))return;
+    try{const u=new URL(details.url);if(!/^https?:$/.test(u.protocol)||popupNetManifests.has(u.href))return;
+     const ct=String(((details.responseHeaders||[]).find(h=>/^content-type$/i.test(h.name))||{}).value||'').toLowerCase();
+     if(/^(?:application|audio)\/(?:vnd\.apple\.mpegurl|x-mpegurl|mpegurl)|^application\/dash\+xml/.test(ct)){console.info('[HIB 3.1.386]',{status:'NET_MANIFEST_SEEN_BY_TYPE',host:u.hostname,path:u.pathname.slice(0,80),type:ct.slice(0,40)});popupNetManifests.add(u.href);}
+    }catch(_){}
+   };
+   browser.webRequest.onHeadersReceived.addListener(popupManifestHdrListener,{urls:['<all_urls>'],types:['xmlhttprequest','media','other']},['responseHeaders']);
    popupMediaListener=details=>{
     if(details.tabId!==probe)return;
     try{const u=new URL(details.url);const p=u.pathname.toLowerCase();
@@ -939,11 +1218,13 @@ const hibRc133ResolveMedia=(msg,sender)=>{
    // This is a read-only preflight. The RC149 live playback loop below
    // retains exclusive responsibility for verifying playable media.
    let hibRc150Probe={engine:'custom',probes:[]};
-   let hibSiteAdaptive=null,hibSiteKnown=null;   // HIB 3.0.7.7/9: hibSiteKnown = the player type this site is registered with (ANY type: html5, jwplayer, videojs, plyr, hlsjs, dashjs, shaka, flowplayer, nplayer, iframe); hibSiteAdaptive = 'dash' / 'hls' when its format is known. Read by the live loop below
+   let hibSiteAdaptive=null,hibSiteKnown=null,hibFastScan=true;
+   const hibHtml5Page=()=>hibSiteKnown==='html5'||(hibRc150Probe&&hibRc150Probe.engine==='html5');   // 3.1.115: a registered html5 site, or this scan has recognised an HTML5 player   // HIB 3.0.7.7/9: hibSiteKnown = the player type this site is registered with (ANY type: html5, jwplayer, videojs, plyr, hlsjs, dashjs, shaka, flowplayer, nplayer, iframe); hibSiteAdaptive = 'dash' / 'hls' when its format is known. Read by the live loop below
    try{
     const saved=await HIBRC150.readProfile(target.hostname,target.pathname);
     hibSiteAdaptive=(saved&&(saved.format==='dash'||saved.engine==='dashjs'||saved.engine==='shaka'))?'dash':(saved&&(saved.format==='hls'||saved.engine==='hlsjs'))?'hls':null;
     hibSiteKnown=(saved&&saved.engine)||null;
+    try{const fs=await browser.storage.local.get('hibFastScan');hibFastScan=fs.hibFastScan!==false;}catch(_){}   // 3.1.115: Tools > Fast scan on known sites (on unless switched off)
     const order=HIBRC150.buildPlan(saved);
     // RC284: do not run every engine when a previously identified engine exists.
     // A failed targeted probe may fall back to the original universal discovery.
@@ -960,6 +1241,24 @@ const hibRc133ResolveMedia=(msg,sender)=>{
      detected:hibRc150Probe.engine,probes:hibRc150Probe.probes,
      elapsedMs:hibRc150Probe.elapsedMs});
    }catch(error){console.warn('[HIB RC150 / ADAPTER DISPATCH] FALLBACK',String(error));}
+   /* HIB 3.1.63 TEST: the scan reads the page's own quality list (generic; the same finder as hib_3162_page_qualities.js) from the scan page itself, a few times while it loads, and keeps it in memory
+    * for the HIB player's Resolution control. Read only, never blocks or changes the scan; a closed scan page just ends it. */
+   /* 3.1.125: read EVERY frame of the scan page (the player of many sites is inside an iframe, and its own script holds the decoded source list: JW Player / video.js 'sources' arrays), and try
+    * early and often (the scan can be finished in 3-5 s). The results of all frames are merged. */
+   /* 3.1.142: reading the scan page EARLY slowed the page start (hanime.tv 3 s -> 30 s): early reads are not done; top frame at 1.2/3.5 s as in 3.1.124, all frames only late */
+   for(const hib3163Ms of [1200,3500,7000])setTimeout(async()=>{
+    try{
+     const res=await browser.tabs.executeScript(probe,{code:HIB3163_FINDER});
+     const merged=new Map();let hrefTop='';
+     for(const r0 of (Array.isArray(res)?res:[])){
+      if(!r0||!Array.isArray(r0.list))continue;
+      if(!hrefTop&&r0.href)hrefTop=r0.href;
+      for(const e of r0.list){if(e&&typeof e.url==='string'&&/^https:/i.test(e.url)&&Number.isInteger(e.res)&&/^(?:hls|dash|file)$/.test(e.format)){const k=e.format+'|'+e.res;if(!merged.has(k))merged.set(k,e);}}
+     }
+     const list=[...merged.values()].slice(0,24);
+     if(list.length>=2){for(const k of new Set([hib3154Key(target.href),hib3154Key(hrefTop||target.href)]))hib3162Pages.set(k,{list,at:Date.now()});console.info('[HIB 3.1.63]',{status:'SCAN_PAGE_QUALITIES_KEPT',count:list.length,resolutions:list.map(e=>e.res),atMs:Date.now()-began});}
+    }catch(_){}
+   },hib3163Ms);
    if(HIB_DEBUG_STOP_AFTER){
     try{const ex=await browser.management.getAll();console.info('[HIB DEBUGSTOP]','extensions-that-can-touch-tabs',JSON.stringify(ex.filter(x=>x.enabled&&x.type==='extension'&&x.id!==browser.runtime.id&&(x.permissions||[]).some(q=>/^(tabs|webRequestBlocking|contextualIdentities|proxy)$/.test(q))).map(x=>x.name+' ['+x.id+'] '+(x.permissions||[]).filter(q=>/^(tabs|webRequestBlocking|contextualIdentities|proxy|webNavigation)$/.test(q)).join('/'))));}catch(e){console.info('[HIB DEBUGSTOP]','management unavailable',String(e));}
     const stages=['html5','jwplayer','videojs','plyr','hlsjs','dashjs','shaka','flowplayer','nplayer','iframe'];
@@ -1027,7 +1326,7 @@ const hibRc133ResolveMedia=(msg,sender)=>{
     const evidence=!player&&!mediaFrame&&links.size>=1&&(heading||selector);
     return {complete:document.readyState!=='loading' && Boolean(document.body),evidence,player:player||mediaFrame,scriptHint:bootstrap,episodeCount:links.size,title,href:location.href};
    })()`;
-   const began=Date.now(),deadline=began+30000;/* RC448: was 45 s (a scan that cannot find a video gave up after 45-50 s: spins for a minute) */let hibScrolls=0;let usableSince=0;let hibAutoplayChecked=false,hibForcePermission=false;let hibClicks=0,hibClickTries=0,hibNextClickAt=began+1200;let hibKnownPath=null;try{const k=new URL(msg.knownSource);hibKnownPath=hibFileKey(k.href);}catch(_){}   /* RC467: REFRESH of an episode HIB already verified once (its saved address ran out): the same file with a new signature is accepted as soon as the page's player config names it, without waiting for the video to play again */
+   const began=Date.now(),deadline=began+30000;/* RC448: was 45 s (a scan that cannot find a video gave up after 45-50 s: spins for a minute) */let hibScrolls=0;let usableSince=0;let hibFastLogged=false;let hibAutoplayChecked=false,hibForcePermission=false,hibAutoplayBlockedAt=0,hibLandingStableAt=0,hibLandingDiag=null;let hibClicks=0,hibClickTries=0,hibNextClickAt=began+1200;let hibKnownPath=null;try{const k=new URL(msg.knownSource);hibKnownPath=hibFileKey(k.href);}catch(_){}   /* RC467: REFRESH of an episode HIB already verified once (its saved address ran out): the same file with a new signature is accepted as soon as the page's player config names it, without waiting for the video to play again */
    const hibKnownHit=h=>{if(!hibKnownPath||h.kind!=='configSource')return false;try{return hibFileKey(h.url)===hibKnownPath;}catch(_){return false;}};
       /* RC465: first click round at 1.2 s (was 3 s); a round that finds no play control is not counted */let hibFramePrep=0;let hibRetry=0;let hibProbeTries=0;
    /* RC468: FAST REFRESH. An episode HIB already verified keeps its player type, page and file path (the saved address only lost its short-lived signature).
@@ -1079,7 +1378,7 @@ const hibRc133ResolveMedia=(msg,sender)=>{
      if(info.evidence && !info.player){
       console.info('[HIB RC131] LANDING_EARLY_EXIT',{path:target.pathname,episodes:info.episodeCount,elapsedMs:Date.now()-began});
       return {...last,ok:false,landing:true,verified:false,episodeCount:info.episodeCount,
-       popupAttempted:true,error:null};
+       popupAttempted:true,error:null,landingDiag:{rule:'rc131-episode-list',atMs:Date.now()-began}};
      }
      // Otherwise run the existing player activation / media discovery loop.
     }
@@ -1098,8 +1397,8 @@ const hibRc133ResolveMedia=(msg,sender)=>{
     if(hibFramePrep<2&&Date.now()-began>(hibFramePrep?2200:800)){hibFramePrep++;browser.tabs.executeScript(probe,{code:"(()=>{let n=0;try{for(const f of document.querySelectorAll('iframe')){const a=(f.getAttribute('allow')||'');if(/autoplay/i.test(a))continue;const bb=f.getBoundingClientRect();if(bb.width<360||bb.height<200)continue;f.setAttribute('allow',(a?a+'; ':'')+'autoplay; fullscreen; encrypted-media');const src=f.getAttribute('src');if(src&&src!=='about:blank'&&f.getBoundingClientRect().width>=200){f.setAttribute('src','about:blank');setTimeout(()=>f.setAttribute('src',src),60);}n++;}}catch(e){}return n;})()"}).then(r=>console.info('[HIB RC346]',{status:'IFRAMES_AUTOPLAY_ALLOWED',count:r&&r[0]})).catch(()=>{});}
     // RC448: click rounds are counted only when something was really clicked (a round that finds no play control, e.g. while a heavy iframe embed is still
     // loading, used to use up the 3 rounds by 9 s and nothing was ever clicked again). Rounds repeat every 2.5 s, at most 14 tries, 3 real clicks.
-    if(hibClicks<3&&hibClickTries<14&&Date.now()>=hibNextClickAt&&![...history.values()].some(h=>h.maxAdvance>=1)){hibClickTries++;hibNextClickAt=Date.now()+1800;browser.tabs.executeScript(probe,{allFrames:true,code:"(()=>{try{ const big=el=>{const r=el.getBoundingClientRect();return r.width>=200&&r.height>=110;}; const fire=(el,x,y)=>{for(const ev of ['pointerdown','mousedown','pointerup','mouseup','click'])el.dispatchEvent(new MouseEvent(ev,{bubbles:true,cancelable:true,clientX:x,clientY:y,view:window}));try{el.click();}catch(e){}}; const vids=[...document.querySelectorAll('video')]; const v=vids.find(big); /* RC447: a play/pause button is a TOGGLE. Never click while a video is already playing (a second round used to pause xanimeporn's video that the first round had just started), and a big video that has its source loaded but sits paused is started with play(), not with another toggle click. */ if(vids.some(x=>!x.paused&&!x.ended&&x.readyState>=2))return false; const loadedPaused=vids.find(x=>big(x)&&x.currentSrc&&x.readyState>=2&&x.paused&&!x.ended); if(loadedPaused){try{loadedPaused.play().catch(()=>{});}catch(e){} return 'play-loaded-video';} const sels=['.vjs-big-play-button','.jw-display-icon-container','.jw-icon-display','.plyr__control--overlaid','[class*=\"big-play\"]','[class*=\"play-button\"]','[class*=\"playbutton\"]','[class*=\"play-overlay\"]','[class*=\"play_button\"]','[aria-label=\"Play\"]','button[title=\"Play\"]','.fp-play','.play-btn','#play','.play']; for(const q of sels){const el=document.querySelector(q);if(el&&el.getBoundingClientRect().width>8){el.click();return 'clicked '+q;}} const emptyVideo=vids.length>0&&vids.every(x=>!x.currentSrc&&x.readyState===0); if(!vids.length&&window.top!==window&&innerWidth<200)return false; /* RC501: a player's own 'Continue watching? You were at 0:29 [Continue] [Restart]' prompt (nhentai34) has to be answered before the video starts: such a button is clicked, but only inside a player / video container (never a site-level 'Continue' of an age gate or consent banner). */ const inPlayer=el=>{const c=el.closest('[class*=player],[id*=player],[class*=video],[id*=video],.plyr,.jwplayer,.video-js,.fp-ui,[class*=embed]');return !!c&&c!==document.body&&c!==document.documentElement;}; let labelled=null; for(const el of document.querySelectorAll('div,span,button,a,svg,i')){const t=(el.innerText||el.getAttribute('aria-label')||el.title||'').trim();if((/^(play|watch|click to play|play video)$/i.test(t)||(/^(continue|resume|continue watching|restart)$/i.test(t)&&inPlayer(el)))&&el.children.length<4){const r=el.getBoundingClientRect();if(r.width>8&&r.height>8&&r.width<innerWidth+5){labelled=el;break;}}} if(labelled){const r=labelled.getBoundingClientRect();fire(labelled,r.left+r.width/2,r.top+r.height/2);return 'clicked-label';} if(emptyVideo||(v&&!v.currentSrc&&v.readyState===0)){ const cx=Math.round(innerWidth/2),cy=Math.round(innerHeight/2); const top=document.elementFromPoint(cx,cy)||v; fire(top,cx,cy); try{(v||vids[0]).play().catch(()=>{});}catch(e){} return 'clicked-center:'+(top&&top.tagName)+'.'+String(top&&top.className).slice(0,30);} return false;}catch(e){return 'err';}})()"}).then(r=>{const res=(r||[]).map(x=>x?.result??x);if(res.some(Boolean))hibClicks++;console.info('[HIB RC346]',{status:'PLAY_ACTIVATION',clicks:hibClicks,tries:hibClickTries,result:res});}).catch(()=>{});}
-    if(Date.now()-began>8000&&![...history.values()].some(h=>!hibRc297LooksLikeAd(h))){
+    if(hibClicks<3&&hibClickTries<14&&Date.now()>=hibNextClickAt&&![...history.values()].some(h=>h.maxAdvance>=1&&!hibRc297LooksLikeAd(h))){hibClickTries++;hibNextClickAt=Date.now()+1800;browser.tabs.executeScript(probe,{allFrames:true,code:"(()=>{try{ const big=el=>{const r=el.getBoundingClientRect();return r.width>=200&&r.height>=110;}; const fire=(el,x,y)=>{for(const ev of ['pointerdown','mousedown','pointerup','mouseup','click'])el.dispatchEvent(new MouseEvent(ev,{bubbles:true,cancelable:true,clientX:x,clientY:y,view:window}));try{el.click();}catch(e){}}; const vids=[...document.querySelectorAll('video')]; const v=vids.find(big); /* RC447: a play/pause button is a TOGGLE. Never click while a video is already playing (a second round used to pause xanimeporn's video that the first round had just started), and a big video that has its source loaded but sits paused is started with play(), not with another toggle click. */ if(vids.some(x=>!x.paused&&!x.ended&&x.readyState>=2))return false; const loadedPaused=vids.find(x=>big(x)&&x.currentSrc&&x.readyState>=2&&x.paused&&!x.ended); if(loadedPaused){try{loadedPaused.play().catch(()=>{});}catch(e){} return 'play-loaded-video';} const sels=['.vjs-big-play-button','.jw-display-icon-container','.jw-icon-display','.plyr__control--overlaid','[class*=\"big-play\"]','[class*=\"play-button\"]','[class*=\"playbutton\"]','[class*=\"play-overlay\"]','[class*=\"play_button\"]','[aria-label=\"Play\"]','button[title=\"Play\"]','.fp-play','.play-btn','#play','.play']; for(const q of sels){const el=document.querySelector(q);if(el&&el.getBoundingClientRect().width>8){el.click();return 'clicked '+q;}} const emptyVideo=vids.length>0&&vids.every(x=>!x.currentSrc&&x.readyState===0); if(!vids.length&&window.top!==window&&innerWidth<200)return false; /* RC501: a player's own 'Continue watching? You were at 0:29 [Continue] [Restart]' prompt (nhentai34) has to be answered before the video starts: such a button is clicked, but only inside a player / video container (never a site-level 'Continue' of an age gate or consent banner). */ const inPlayer=el=>{const c=el.closest('[class*=player],[id*=player],[class*=video],[id*=video],.plyr,.jwplayer,.video-js,.fp-ui,[class*=embed]');return !!c&&c!==document.body&&c!==document.documentElement;}; let labelled=null; for(const el of document.querySelectorAll('div,span,button,a,svg,i')){const t=(el.innerText||el.getAttribute('aria-label')||el.title||'').trim(); /* RC502: a label is not always the bare word - 'Play video: <Title>' / 'Watch <Title>' is common; match the leading phrase, not the whole string, but cap length so an unrelated block of body text starting with 'Watch' can't qualify. */ if((((/^(?:play(?:\\s+video)?|watch|click to play)\\b/i.test(t))&&t.length<=80)||(/^(continue|resume|continue watching|restart)$/i.test(t)&&inPlayer(el)))&&el.children.length<4){const r=el.getBoundingClientRect();if(r.width>8&&r.height>8&&r.width<innerWidth+5){labelled=el;break;}}} if(labelled){const r=labelled.getBoundingClientRect();fire(labelled,r.left+r.width/2,r.top+r.height/2);return 'clicked-label';} if(emptyVideo||(v&&!v.currentSrc&&v.readyState===0)){ const cx=Math.round(innerWidth/2),cy=Math.round(innerHeight/2); const top=document.elementFromPoint(cx,cy)||v; fire(top,cx,cy); try{(v||vids[0]).play().catch(()=>{});}catch(e){} return 'clicked-center:'+(top&&top.tagName)+'.'+String(top&&top.className).slice(0,30);} return 'no-match';}catch(e){return 'err:'+String(e&&e.message||e).slice(0,80);}})()"}).then(r=>{const res=(r||[]).map(x=>x?.result??x);if(res.some(x=>x&&x!=='no-match'&&!/^err:/.test(String(x))))hibClicks++;console.info('[HIB RC346] PLAY_ACTIVATION '+JSON.stringify({clicks:hibClicks,tries:hibClickTries,result:res}));}).catch(e=>console.info('[HIB RC346] PLAY_ACTIVATION_EXEC_FAILED '+String(e)));}
+    if(Date.now()-began>3500&&![...history.values()].some(h=>!hibRc297LooksLikeAd(h))){   // HIB395_FASTER_LANDING: was 8 s; the decisions inside keep their own minimum times
      try{
       // SOURCE DOWN: the player (or the page itself) shows an error page such as "404 - Not found". Nothing can be played now,
       // but the source may come back, so report it like a landing page (apostrophe) and let the card be retried later.
@@ -1109,7 +1408,7 @@ const hibRc133ResolveMedia=(msg,sender)=>{
        return bad&&t.length<350&&(window.top===window||(innerWidth>=300&&innerHeight>=150))?{down:true,text:t.slice(0,80),href:location.href,top:window.top===window}:null;
       })()`});
       const dead=(deadRows||[]).map(r=>r?.result??r).find(r=>r&&r.down);
-      if(dead){
+      if(dead&&Date.now()-began>8000){
        console.info('[HIB RC297]',{status:'SOURCE_DOWN',frame:dead.href,text:dead.text,elapsedMs:Date.now()-began});
        return {...last,ok:false,landing:true,reason:'source-down',verified:false,episodeCount:0,popupAttempted:true,error:null};
       }
@@ -1123,6 +1422,14 @@ const hibRc133ResolveMedia=(msg,sender)=>{
        const players=[...document.querySelectorAll('video,video-js,.video-js,.jwplayer,.jw-video,[data-jwplayer-id],.plyr,.plyr__video-wrapper,.flowplayer,.fp-player,.dplayer,.art-video-player')].filter(el=>big(el)&&notPreview(el));
        const frames=[...document.querySelectorAll('iframe[src],embed[src],object[data]')].filter(f=>{const r=f.getBoundingClientRect();return r.width>=360&&r.height>=200&&/(player|embed|stream|video)/i.test((f.getAttribute('src')||f.getAttribute('data')||'')+' '+(f.className||'')+' '+(f.id||''));});
        if(players.length||frames.length)return {landing:false};
+       /* HIB395_FASTER_LANDING: does the page hold ANY element a player could grow out of (a video of any size, or an iframe that is not an ad)? */
+       const adSrc=/(?:adshow|adserver|doubleclick|googlesyndication|exoclick|trafficjunky|juicyads|jads[.]co|clickadu|adsterra|propeller|popcash|tsyndicate|realsrv|recaptcha|disqus|facebook|twitter)/i;
+       /* only elements that could hold a player: shown and at least 200x110 (hidden / pixel-size tracker and widget frames do not count) */
+       const sized=el=>{const r=el.getBoundingClientRect();const cs=getComputedStyle(el);return r.width>=200&&r.height>=110&&cs.display!=='none'&&cs.visibility!=='hidden';};
+       /* a looping preview / teaser clip used as a page banner is not a player (same notPreview rule as the player check above) */
+       const mediaList=[...document.querySelectorAll('video,video-js,.video-js,.jwplayer,.plyr,.flowplayer,.dplayer,.art-video-player')].filter(el=>sized(el)&&notPreview(el)&&!(el.parentElement&&el.parentElement.closest('video,video-js,.video-js,.jwplayer,.plyr,.flowplayer,.dplayer,.art-video-player'))).concat([...document.querySelectorAll('iframe')].filter(f=>{const s=f.getAttribute('src')||'';return s&&s!=='about:blank'&&!adSrc.test(s)&&sized(f);}));
+       const mediaEls=mediaList.length;
+       const mediaWhat=mediaList.slice(0,3).map(el=>{const r=el.getBoundingClientRect();let s=el.getAttribute('src')||'';try{s=s?new URL(s,location.href).hostname:'';}catch(e){}return el.tagName.toLowerCase()+(s?':'+s:'')+':'+Math.round(r.width)+'x'+Math.round(r.height);});
        const button=[...document.querySelectorAll('a[href],button,[role="button"],.btn,.button')].filter(el=>{const t=txt(el);return t&&t.length<=30&&ok.test(t)&&visible(el)&&!inMenu(el);})[0];
        const eps=new Set();
        for(const a of document.querySelectorAll('a[href]')){
@@ -1130,19 +1437,28 @@ const hibRc133ResolveMedia=(msg,sender)=>{
         if(/episode[ ]*[0-9]+/i.test(t)){try{const u=new URL(a.href);if(u.origin===location.origin&&u.pathname!==location.pathname)eps.add(u.href);}catch(e){}}
        }
        const gated=/(premium members only|members only|(log ?in|sign ?in|subscribe) to (watch|view|play))/i.test((document.body&&document.body.innerText)||'');
-       return {landing:gated||!!button||eps.size>=3,gated:gated,button:button?txt(button):null,episodes:eps.size};
+       return {landing:gated||!!button||eps.size>=3,gated:gated,button:button?txt(button):null,episodes:eps.size,mediaEls,mediaWhat,complete:document.readyState==='complete'};
       })()`});
       const info=res&&res[0];
-      if(info&&info.landing&&(info.gated||Date.now()-began>15000)){
+      /* HIB395_FASTER_LANDING: the flat 15 s wait made a plain series / info page (episode list, no player, no media request at all) take 16-18 s to get
+       * its apostrophe. Now it is reported once the page has looked like a landing page continuously for 1.5 s and 9 s have passed - still past both
+       * lazy-player scrolls (1.5 s / 6 s) and the first play-activation rounds. Any media request seen meanwhile (non-ad) keeps the old path. */
+      if(info&&info.landing){if(!hibLandingStableAt)hibLandingStableAt=Date.now();}else hibLandingStableAt=0;
+      /* A page with NO video element and NO non-ad iframe at all (fully loaded) has nothing that can turn into a player: 4.5 s + 1 s stable is enough.
+       * A page that has such an element (maybe a lazy player) keeps the 9 s + 1.5 s rule. */
+      const hibNoMediaEls=!!(info&&info.mediaEls===0&&(info.complete||Date.now()-began>=6000));   // ad scripts can keep readyState from ever reaching 'complete'
+      hibLandingDiag={mediaEls:info?info.mediaEls:null,mediaWhat:info?info.mediaWhat:null,complete:info?info.complete:null,eps:info?info.episodes:null,button:info?info.button:null,stableMs:hibLandingStableAt?Date.now()-hibLandingStableAt:0,atMs:Date.now()-began};
+      const hibLandingQuick=!!(info&&info.landing&&hibLandingStableAt&&(hibNoMediaEls?(Date.now()-hibLandingStableAt>=1000&&Date.now()-began>=4500):(Date.now()-hibLandingStableAt>=1500&&Date.now()-began>=9000)));
+      if(info&&info.landing&&(info.gated||hibLandingQuick||Date.now()-began>15000)){
        // LANDING PAGE: no video is ready to play (no real-size player), and the page offers a Watch / Play button or a list
        // of episodes. Report it at once: the bridge closes this popup and the card is marked with an apostrophe.
        console.info('[HIB RC297]',{status:'LANDING_PAGE',button:info.button,episodes:info.episodes,elapsedMs:Date.now()-began});
-       return {...last,ok:false,landing:true,reason:info.gated?'members-only':'no-video-ready',verified:false,episodeCount:info.episodes||0,popupAttempted:true,error:null};
+       return {...last,ok:false,landing:true,reason:info.gated?'members-only':'no-video-ready',verified:false,episodeCount:info.episodes||0,popupAttempted:true,error:null,landingDiag:{...hibLandingDiag,rule:info.gated?'gated':hibLandingQuick?(hibNoMediaEls?'quick-no-media':'quick-9s'):'15s'}};
       }
      }catch(_){}
     }
     let rows;
-    try{await browser.tabs.executeScript(probe,{code:'window.__hibNetManifests='+JSON.stringify([...popupNetManifests].slice(-12))+';window.__hibNetMedia='+JSON.stringify([...popupNetMedia].slice(-6))+';'});}catch(_){}
+    try{await browser.tabs.executeScript(probe,{allFrames:true,code:'window.__hibNetManifests='+JSON.stringify([...popupNetManifests].slice(-12))+';window.__hibNetMedia='+JSON.stringify([...popupNetMedia].slice(-6))+';'});}catch(_){}
     try{rows=await browser.tabs.executeScript(probe,{allFrames:true,code:`(async()=>{
      const items=[];const add=(raw,kind,el)=>{if(!raw)return;try{
       const u=new URL(raw,location.href);if(!/^https?:$/.test(u.protocol))return;
@@ -1242,7 +1558,11 @@ const hibRc133ResolveMedia=(msg,sender)=>{
      }
      for(const m of (window.__hibNetMedia||[]))add(m,'netMedia',null);
      try{const pwj=window.wrappedJSObject||window;if(typeof pwj.jwplayer==='function'){const jp=pwj.jwplayer();const pl=(jp&&jp.getPlaylist&&jp.getPlaylist())||[];
-      for(const it of Array.from(pl)){for(const so of Array.from((it&&it.sources)||[])){if(so&&so.file)add(String(so.file),'configSource',null);}if(it&&it.file)add(String(it.file),'configSource',null);}}}catch(_){}
+      /* 3.1.386: the JW playlist entry is what JW's own <video> plays (often from a blob: URL through MSE), so it is measured on that element. Before, it was added with no element: readyState 0 and
+         time 0 while the frame's playback advance was counted, so it could never verify AND it hid the network playlist (3.1.141 skips when anything advanced) - the scan ran out after 30 s. */
+      let jwEl=null;try{const c=jp&&jp.getContainer&&jp.getContainer();jwEl=(c&&c.querySelector&&c.querySelector('video'))||null;}catch(_){}
+      if(!jwEl&&hibMainEl&&String(hibMainEl.src||'').startsWith('blob:'))jwEl=hibMainEl;
+      for(const it of Array.from(pl)){for(const so of Array.from((it&&it.sources)||[])){if(so&&so.file)add(String(so.file),'configSource',jwEl);}if(it&&it.file)add(String(it.file),'configSource',jwEl);}}}catch(_){}
      try{let sn=0;const seenS=new Set();const bs=String.fromCharCode(92);
       for(const sc of document.scripts){const raw=sc.textContent||'';if(raw.length<30||raw.length>900000)continue;
        const tx=raw.split(bs+'/').join('/');
@@ -1255,6 +1575,7 @@ const hibRc133ResolveMedia=(msg,sender)=>{
      // anything without a known extension must really start with #EXTM3U before it counts.
      const netOk=window.__hibNetVerified||(window.__hibNetVerified=new Map());
      for(const m of (window.__hibNetManifests||[])){
+      if(window!==window.top&&!(hibMainEl&&String(hibMainEl.src||'').startsWith('blob:')))break;   // 3.1.386: see the allFrames note where the list is set
       let ok=true;
       try{const pn=new URL(m).pathname.toLowerCase();
        if(!pn.endsWith('.m3u8')&&!pn.endsWith('.mpd')){
@@ -1301,19 +1622,9 @@ const hibRc133ResolveMedia=(msg,sender)=>{
       if(!(okAt&&Date.now()-okAt<10*60*1000)){
        const pr=await browser.tabs.executeScript(probe,{code:hibRc111PlaybackCode});const st=pr?.[0]?.result??pr?.[0];
        if(st==='allowed')hibRc312AutoplayOk.set(target.origin,Date.now());
-       else if(st==='NotAllowedError'){
-        rc114PermissionState='NotAllowedError';hibForcePermission=true;
-        const blockedAnswer={...last,ok:false,verified:false,autoplayPermission:{status:'site-allow-required',requestedOrigin:target.origin},popupAttempted:true};
-        console.info('[HIB RC346]',{status:'AUTOPLAY_BLOCKED_PREFLIGHT',origin:target.origin});
-        if(msg.permissionRetry||(hibPermTried.has(target.origin)&&Date.now()-hibPermTried.get(target.origin)<600000))return blockedAnswer;
-        const after=await hibRc108PermissionFlow({target,priorWindow,priorTab,store:hibStore,closeScan:async()=>{
-          if(popup?.id!=null)await browser.windows.remove(popup.id).catch(()=>{});
-          else if(popup?.isTab&&hibGuardProbe!==null)await browser.tabs.remove(hibGuardProbe).catch(()=>{});
-          popup=null;}});
-        if(after==='allowed')return {...last,ok:false,verified:false,autoplayPermission:{status:'allowed-after-close',requestedOrigin:target.origin},popupAttempted:true};
-        if(after==='NotAllowedError')return blockedAnswer;
-        return {...last,ok:false,verified:false,autoplayPermission:{status:'recheck-after-close',requestedOrigin:target.origin,probeResult:after},popupAttempted:true};
-       }
+       /* HIB395_AUTOPLAY_STREAM_GRACE: a blocked preflight no longer answers 'blocked' at once; the RC114 branch below decides
+        * (same permission flow, same 10-minute guard) once the stream-manifest grace period is over. */
+       else if(st==='NotAllowedError'){rc114PermissionState='NotAllowedError';hibForcePermission=true;hibAutoplayBlockedAt=Date.now();console.info('[HIB RC346]',{status:'AUTOPLAY_BLOCKED_PREFLIGHT',origin:target.origin});}
       }
      }catch(_){}
     }
@@ -1338,9 +1649,31 @@ const hibRc133ResolveMedia=(msg,sender)=>{
     // RC448 diagnostics: one line every ~2 s describing what the scan sees (visible in HIB_SCANLOG.txt)
     if(!window.__hibTickLog||Date.now()-window.__hibTickLog>1900){window.__hibTickLog=Date.now();
      console.info('[HIB RC448 TICK]',{t:Date.now()-began,clicks:hibClicks,tries:hibClickTries,frames:frames.length,hist:[...history.values()].slice(0,4).map(h=>({k:h.kind,u:String(h.url).slice(-26),adv:Math.round((h.maxAdvance||0)*10)/10,rs:h.readyState,w:h.w,h:h.h}))});}
+    /* HIB 3.1.54 TEST: remember the resolutions of this one video for the player's Resolution list (same duration within 2 s, or sibling <source> files; https; a resolution in the address). */
+    try{
+     const hib3154Pool=usablePref.filter(h=>h.kind!=='hlsManifest'&&h.kind!=='configSource'&&/^https:/i.test(String(h.url)));
+     const hib3154Dur=Math.max(0,...hib3154Pool.map(h=>h.maxDuration||0));
+     const hib3154Same=hib3154Pool.filter(h=>h.kind==='source'||!(h.maxDuration>0)||(hib3154Dur-h.maxDuration)<=2);
+     const hib3154By=new Map();
+     for(const h of hib3154Same){const r=hibRc297Res(h.url);if(r>=144&&r<=4320&&!hib3154By.has(r))hib3154By.set(r,{url:h.url,label:r+'p',res:r});}
+     if(hib3154By.size>=2){
+      const list=[...hib3154By.values()].sort((x,y)=>y.res-x.res);
+      hib3154Variants.set(hib3154Key(target.href),{list,at:Date.now()});
+      while(hib3154Variants.size>40)hib3154Variants.delete(hib3154Variants.keys().next().value);
+      console.info('[HIB 3.1.54]',{status:'SCAN_RESOLUTIONS_KEPT',count:list.length,labels:list.map(x=>x.label)});
+     }
+    }catch(_){}
+    /* 3.1.141 NET PLAYLIST AS CANDIDATE: see the note in the build; only while the fast-scan switch is on */
+    if(hibFastScan&&Date.now()-began>=3000&&![...history.values()].some(x=>x.maxAdvance>=1&&!hibRc297LooksLikeAd(x))){
+     for(const nm of popupNetManifests){
+      if(history.has(nm))continue;
+      history.set(nm,{url:nm,kind:'hlsManifest',frame:target.href,firstSeenMs:Date.now()-began,seenAtWall:Date.now(),observations:1,maxMediaTime:0,maxAdvance:0,playAttempts:0,visibility:'visible',w:0,h:0,readyState:0,fromNet:true});
+      console.info('[HIB 3.1.141]',{status:'NET_MANIFEST_RECORDED',url:String(nm).slice(-40),atMs:Date.now()-began});
+     }
+    }
     /* RC495: a manifest seen for 2.5 s is checked once in the background (hibManifestAlive); a verified one may be accepted below after 6 s if nothing else has moved. */
     for(const h of history.values()){
-     if(h.kind!=='hlsManifest'||h.mTried)continue;if((Date.now()-began)-(h.firstSeenMs||0)<2500)continue;
+     if((h.kind!=='hlsManifest'&&!(h.kind==='configSource'&&/[.](?:m3u8|mpd)$/i.test(hibUrlPath(h.url))))||h.mTried)continue;if((Date.now()-began)-(h.firstSeenMs||0)<2500)continue;
      h.mTried=true;hibManifestAlive(h.url).then(ok=>{h.mVerified=ok;console.info('[HIB RC495]',{status:'MANIFEST_CHECK',ok,url:String(h.url).slice(-50),atMs:Date.now()-began});}).catch(()=>{});
     }
     // RC106: Autoplay denial is not media failure. Open an actionable episode tab
@@ -1357,7 +1690,15 @@ const hibRc133ResolveMedia=(msg,sender)=>{
       }catch(e){console.info('[HIB RC114] PERMISSION_PROBE_INCONCLUSIVE',String(e));}
       console.info('[HIB RC114] EFFECTIVE_AUTOPLAY',rc114PermissionState,target.origin);
     }
-    if(((permissionDenied && tick>=2)||hibForcePermission) && rc114PermissionState==='NotAllowedError'){
+    /* HIB395_AUTOPLAY_STREAM_GRACE: autoplay being blocked in the scan window only stops the PAGE's player from starting. A player
+     * that already holds its stream address (a JW Player playlist / config entry, or a manifest seen on the network) does not need
+     * to play for HIB to use it - HIB's own player plays it. So when autoplay is blocked, wait up to 9 s for such a stream manifest
+     * to pass the RC495 manifest check (accepted below) before answering 'autoplay blocked'. Before, the preflight answered after
+     * ~1 s and an embed whose player never autostarts (autostart:false) always ended as a landing. */
+    if(!hibAutoplayBlockedAt&&rc114PermissionState==='NotAllowedError')hibAutoplayBlockedAt=Date.now();
+    const hibStreamCands=[...history.values()].filter(x=>x.kind==='hlsManifest'||(x.kind==='configSource'&&/[.](?:m3u8|mpd)$/i.test(hibUrlPath(x.url))));
+    const hibStreamGrace=!!hibAutoplayBlockedAt&&Date.now()-hibAutoplayBlockedAt<9000&&(Date.now()-hibAutoplayBlockedAt<3500||hibStreamCands.some(x=>x.mVerified!==false));
+    if(((permissionDenied && tick>=2)||hibForcePermission) && rc114PermissionState==='NotAllowedError' && !hibStreamGrace){
      const blockedAnswer2={...last,ok:false,verified:false,autoplayPermission:{status:'site-allow-required',requestedOrigin:target.origin},autoplayBlocked:true,popupAttempted:true};
      // RC420: RESTORED. Autoplay detected as blocked -> open the site's tab with the permission tip (top right) so the user can pick
      // "Allow Audio and Video" from the autoplay/permissions icon next to the shield, then Dismiss; HIB verifies and resumes. This branch used to
@@ -1383,7 +1724,7 @@ const hibRc133ResolveMedia=(msg,sender)=>{
     // advanced. From 5 s on, a candidate URL the player exposes is accepted WITHOUT playback (it is handed to the HIB player, not played here);
     // from 8 s with no candidate the scan stops instead of spinning on.
     const hibUnsupported=[...errors].some(e=>/NotSupportedError|not suitable|SRC_NOT_SUPPORTED|not supported|unsupported|did not support|MediaError code [34]|MEDIA_ERR_(?:DECODE|SRC_NOT_SUPPORTED)/i.test(e));
-    const hibNoneAdvanced=![...history.values()].some(x=>x.maxAdvance>=1);
+    const hibNoneAdvanced=![...history.values()].some(x=>x.maxAdvance>=1&&!hibRc297LooksLikeAd(x));   /* 3.1.141: a playing advert does not count as 'the video has started' */
     const hibUnsupportedMode=hibUnsupported&&hibNoneAdvanced&&Date.now()-began>=5000;
      // RC453: an ADAPTIVE (DASH / HLS) page player that is fully loaded and big but does not advance in this background window (the site's own player needs a real
      // gesture; hstream) is accepted after 8 s, like the 'unsupported' case: the manifest is handed to the HIB player, which plays it with dash.js / hls.js.
@@ -1393,19 +1734,117 @@ const hibRc133ResolveMedia=(msg,sender)=>{
      const hibIdleMs=hibSiteKnown?1200:8000;
      const hibFileOrManifest=/\.(?:mpd|m3u8|mp4|webm|m4v)(?:[?#]|$)/i,hibManifestOnly=/\.(?:mpd|m3u8)(?:[?#]|$)/i;
      const hibIdleReady=h=>hibNoneAdvanced&&Date.now()-began>=hibIdleMs&&(((h.kind==='currentSrc'||h.kind==='source')&&(hibSiteKnown?hibFileOrManifest:hibManifestOnly).test(String(h.url).split('?')[0]+'')&&(h.readyState||0)>=3&&h.w*h.h>=80000)||(hibSiteAdaptive==='dash'&&/^(?:netMedia|configSource|scriptSource)$/.test(h.kind)&&/\.mpd(?:[?#]|$)/i.test(String(h.url).split('?')[0]+'')));
+    /* 3.1.115 FAST SCAN, HTML5 PAGE. The site is registered as plain HTML5, or this scan has just recognised an HTML5 player on the page. The page's video elements show file addresses (mp4 / webm / m4v):
+     * ONE tiny range request per address reads the response headers only (real video content type, size). Among the addresses that answer as a real video of at least 4 MB the LARGEST is the episode
+     * (the adverts on such pages are a few KB to a few MB; the episode is tens or hundreds of MB), and it is accepted without waiting for anything to load or play in this hidden tab: 0.9 s into the
+     * scan when it is 20 MB or more, 2.5 s otherwise. The usual advert checks still apply. A page with no such address, or a failed check, takes the normal route unchanged.
+     * Switch: Tools > Fast scan on known sites. */
+    const hibFastKinds=/^(?:currentSrc|source|src)$/,hibFastFile=/[.](?:mp4|webm|m4v)[\/]?$/i;
+    if(hibFastScan&&hibHtml5Page())for(const h of history.values()){
+     if(h.fastTried||!hibFastKinds.test(h.kind)||!hibFastFile.test(String(h.url).split('?')[0]+''))continue;
+     h.fastTried=true;hibFastProbe(h.url).then(r=>{h.fastOk=r.ok;h.fastTotal=r.total;console.info('[HIB 3.1.115]',{status:'FAST_PROBE',ok:r.ok,total:r.total,http:r.status,type:r.ct,url:String(h.url).slice(-40),atMs:Date.now()-began});});
+    }
+    const hibFastHtml5=h=>hibFastScan&&hibHtml5Page()&&hibFastKinds.test(h.kind)&&h.fastOk===true&&Date.now()-began>=((h.fastTotal||0)>=20000000?900:2500)&&!((h.maxDuration||0)>0&&(h.maxDuration||0)<60);
+    // 3.1.200: the sole observed, actually played short source
+    // bypasses soft size/duration heuristics only.
+    // Hard ad URL, sponsor and preview rules still apply.
+    const hibSingleShortPlayed=history.size===1&&
+     [...history.values()].some(h=>
+      h.maxDuration>0&&h.maxDuration<60&&
+      h.maxAdvance>=1&&h.maxMediaTime>=1&&
+      h.readyState>=2);
+    if(hibSingleShortPlayed)
+     console.info('[HIB 3.1.200]',{
+      status:'VERIFIED_SINGLE_SHORT_SOURCE',
+      duration:[...history.values()][0].maxDuration
+     });
+
+    /* HIB SOURCE VERIFICATION PHASE 2:
+     * Source availability is separate from playback readiness.
+     * Preserve legacy verification for ambiguous candidates.
+     */
+    const hibSV2Kinds=/^(?:currentSrc|source|configSource)$/;
+
+    const hibSV2Eligible=h=>{
+      try{
+        return hibFastScan &&
+          !hibHtml5Page() &&
+          !!hibSiteKnown &&
+          hibSiteKnown!=='custom' &&
+          hibSV2Kinds.test(h.kind) &&
+          /^https:/i.test(h.url) &&
+          hibFastFile.test(new URL(h.url).pathname) &&
+          h.w*h.h>=80000 &&
+          h.observations>=2 &&
+          Date.now()-began-h.firstSeenMs>=1000 &&
+          !(h.maxDuration>0&&h.maxDuration<60) &&
+          !hibRc297LooksLikeAd(h);
+      }catch(_){return false;}
+    };
+
+    const hibSV2Pool=[...history.values()].filter(
+      h=>!hibRc297LooksLikeAd(h)
+    );
+
+    const hibSV2Candidate=
+      hibSV2Pool.length===1 &&
+      hibSV2Eligible(hibSV2Pool[0])
+        ? hibSV2Pool[0]:null;
+
+    if(hibSV2Candidate&&!hibSV2Candidate.sv2Tried){
+      const h=hibSV2Candidate;
+      h.sv2Tried=true;
+      console.info('[HIB SV2]',{
+        status:'SOURCE_PROBE_STARTED',
+        engine:hibSiteKnown,
+        kind:h.kind,
+        elapsedMs:Date.now()-began,
+        readyState:h.readyState
+      });
+
+      hibFastProbe(h.url).then(r=>{
+        h.sv2Ok=r.ok&&r.total>=20000000;
+        h.sv2Total=r.total;
+        console.info('[HIB SV2]',{
+          status:'SOURCE_PROBE_COMPLETED',
+          ok:h.sv2Ok,
+          http:r.status,
+          total:r.total,
+          elapsedMs:Date.now()-began
+        });
+      }).catch(()=>{h.sv2Ok=false;});
+    }
+
+    const hibSV2Ready=h=>
+      hibSV2Candidate===h &&
+      h.sv2Ok===true &&
+      hibSV2Eligible(h);
+
     const usable=[...history.values()].filter(h=>
-      !hibRc297LooksLikeAd(h) &&
-      (h.observations>=1) && ((h.maxAdvance>=1 && h.maxMediaTime>=1 && h.readyState>=2) || (h.kind==='hlsManifest'&&h.mVerified===true&&Date.now()-began>=(hibSiteKnown?1500:6000)&&hibNoneAdvanced) || (hibUnsupportedMode&&/^(?:currentSrc|src|videojs|source|configSource|scriptSource|netMedia)$/.test(h.kind)) || hibIdleReady(h) || hibKnownHit(h) || ((h.kind==='configSource'||h.kind==='netMedia'||h.kind==='scriptSource') && [...history.values()].some(x=>x.maxAdvance>=1&&x.maxMediaTime>=1&&x.readyState>=2))) &&
+      !hibRc297LooksLikeAd(h,hibSingleShortPlayed) &&
+      (h.observations>=1) && ((h.maxAdvance>=1 && h.maxMediaTime>=1 && h.readyState>=2) || ((h.kind==='hlsManifest'||h.kind==='configSource')&&h.mVerified===true&&Date.now()-began>=(hibSiteKnown?1500:6000)&&hibNoneAdvanced) || (hibUnsupportedMode&&/^(?:currentSrc|src|videojs|source|configSource|scriptSource|netMedia)$/.test(h.kind)) || hibIdleReady(h) || hibFastHtml5(h) || hibSV2Ready(h) || hibKnownHit(h) || ((h.kind==='configSource'||h.kind==='netMedia'||h.kind==='scriptSource') && [...history.values()].some(x=>x.maxAdvance>=1&&x.maxMediaTime>=1&&x.readyState>=2))) &&
       (Date.now()-began-h.firstSeenMs)>=((h.kind==='configSource'||hibRc297SlugScore(h.url,target)>=2)?250:1000) && /^(?:currentSrc|src|videojs|source|hlsManifest|configSource|netMedia|scriptSource)$/.test(h.kind) &&
       !/(?:^|[\/_-])(?:ad|ads|adverts?|advertis(?:e|es|ing|ements?)|promos?|promotions?|preroll|partners?|sponsors?|sponsored|affiliates?)(?:[\/_-]|$)/i.test(new URL(h.url).pathname));
     let usablePref=usable;
+    if(hibFastScan&&hibHtml5Page()){const fastC=usable.filter(h=>hibFastHtml5(h)).sort((a,b)=>(b.fastTotal||0)-(a.fastTotal||0));
+     if(fastC.length){usablePref=[fastC[0]];if(!hibFastLogged){hibFastLogged=true;console.info('[HIB 3.1.115]',{status:'FAST_SCAN_HTML5_ACCEPT',elapsedMs:Date.now()-began,total:fastC[0].fastTotal,url:String(fastC[0].url).slice(-40),candidates:fastC.length});}}}
+    /* 3.1.119 (from 3.1.52): duration comparison between candidate videos. Ads are almost always 20-30 s (never above about 60 s). When two or more usable candidates have a known duration, every candidate
+     * of 60 s or less that is more than 2 s shorter than the longest is the ad and is dropped. Candidates of nearly the same duration are resolution variants and all stay. Unknown duration is never dropped. The longest always stays. */
+    try{
+     const hibKnownDur=usablePref.filter(h=>h.maxDuration>0);
+     if(hibKnownDur.length>=2){
+      const hibLongest=Math.max(...hibKnownDur.map(h=>h.maxDuration));
+      const hibKeep=usablePref.filter(h=>!(h.maxDuration>0&&h.maxDuration<=60&&hibLongest-h.maxDuration>2));
+      if(hibKeep.length&&hibKeep.length<usablePref.length){console.info('[HIB 3.1.52]',{status:'SHORTER_CANDIDATES_DROPPED_AS_ADS',longest:hibLongest,dropped:usablePref.length-hibKeep.length});usablePref=hibKeep;}
+     }
+    }catch(_){}
     try{
      // (no 'own frame first' rule: many sites keep the real player in an iframe and put native ads in the page itself)
      // The player's own configured episode source beats whatever is playing (ads often play first).
      const cfg=usablePref.filter(h=>h.kind==='configSource');
      if(cfg.length){
       const best=[...cfg].sort((a,b)=>hibRc297Res(b.url)-hibRc297Res(a.url))[0];
-      if(await hibRc297RangeOk(best.url)){usablePref=[best];console.info('[HIB RC297]',{status:'CONFIG_SOURCE_PREFERRED',url:best.url});}
+      if(hibSV2Ready(best)||await hibRc297RangeOk(best.url)){usablePref=[best];console.info('[HIB RC297]',{status:'CONFIG_SOURCE_PREFERRED',url:best.url});}
       else{usablePref=usablePref.filter(h=>h.kind!=='configSource');console.warn('[HIB RC297]',{status:'CONFIG_SOURCE_NOT_PLAYABLE',url:best.url});}
      }
      // A source that carries the page's own slug / id is the episode, even while an ad plays first.
@@ -1439,6 +1878,15 @@ const hibRc133ResolveMedia=(msg,sender)=>{
     let primarySel=primary;
     if(primary.length>1){
      const seen=[...popupNetManifests];
+       console.info('[HIB RC544 RESOLVER PLAYLISTS]',{
+        count:primary.length,
+        candidates:primary.map(h=>{
+         try{
+          const u=new URL(h.url);
+          return {host:u.hostname,path:u.pathname};
+         }catch(_){return {invalid:true};}
+        })
+       });
      const rank=u=>{const i=seen.indexOf(u);return i<0?1e9:i;};
      primarySel=[[...primary].sort((a,b)=>rank(a.url)-rank(b.url))[0]];
      console.info('[HIB RC295]',{status:'MULTIPLE_PLAYLISTS_FIRST_OBSERVED_CHOSEN',count:primary.length,url:primarySel[0].url});
@@ -1466,13 +1914,23 @@ const hibRc133ResolveMedia=(msg,sender)=>{
     }
     if(pickUrl){
       const picked=chosen.find(h=>h.url===pickUrl);
+       const hibSV2Accepted=hibSV2Ready(picked);
+       if(hibSV2Accepted)console.info('[HIB SV2]',{
+         status:'SOURCE_ONLY_ACCEPTED',
+         elapsedMs:Date.now()-began,
+         firstSeenMs:picked.firstSeenMs,
+         readyState:picked.readyState,
+         maxAdvance:picked.maxAdvance,
+         total:picked.sv2Total,
+         engine:hibSiteKnown
+       });
       if(hibUnsupportedMode&&!(picked.maxAdvance>=1))console.info('[HIB RC346]',{status:'UNSUPPORTED_VIDEO_SOURCE_HANDED_OVER',url:picked.url,kind:picked.kind,elapsedMs:Date.now()-began});
       const hibFormat=/[.]m3u8(?:$|[?#])/i.test(picked.url)||picked.kind==='hlsManifest'||/(?:^|\/)hls(?:\/|$)/i.test(new URL(picked.url).pathname)?'hls':/[.]mpd(?:$|[?#])/i.test(picked.url)?'dash':'direct';
-      const result={...last,mediaFormat:hibFormat,rc150DetectedEngine:hibRc150Probe.engine,ok:true,verified:true,playbackUnverified:!!(hibUnsupportedMode&&!(picked.maxAdvance>=1)),url:picked.url,candidateUrl:picked.url,
+      const result={...last,mediaFormat:hibFormat,rc150DetectedEngine:hibRc150Probe.engine,ok:true,verified:true,sourceOnlyVerified:hibSV2Accepted,playbackUnverified:!!((hibSV2Accepted||hibUnsupportedMode)&&!(picked.maxAdvance>=1)),url:picked.url,candidateUrl:picked.url,
        candidateCount:1,candidates:[picked],extractionOnly:true,
        diagnosticSnapshots,autoplayErrors:[...errors],
        error:null};
-      await browser.storage.local.set({hibRc75LastDiscovery:result}).catch(()=>{});
+      await browser.storage.local.set({hibRc75LastDiscovery:{...result,at:Date.now(),pageHref:target.href}}).catch(()=>{});
       await hibRc78SaveProfile(target.hostname,picked.url,picked.frame,'rendered-popup/live-video').catch(e=>console.warn('[HIB RC78] PROFILE_SAVE_FAILED',String(e)));
       try{let eng=hibRc150Probe.engine;
        if(eng==='custom'){let cross=false;try{cross=new URL(picked.frame).origin!==target.origin;}catch(_){}eng=cross?'iframe':'html5';}
@@ -1484,7 +1942,7 @@ const hibRc133ResolveMedia=(msg,sender)=>{
       try {
        const source=new URL(picked.url),frame=new URL(picked.frame);
        /* RC459: ANY https frame that played the file is the right Referer for it (a video served to an embed on another site: page -> embed host -> media host needs the EMBED's address, not the page's). */
-       if(source.protocol==='https:' && frame.protocol==='https:'){
+       if(!(hibSV2Accepted&&!(picked.maxAdvance>=1))&&source.protocol==='https:' && frame.protocol==='https:'){
         hib101MediaOriginHints.set(source.href,{referrer:frame.href,until:Date.now()+30*60*1000,source:'verified-popup'});
         console.info('[HIB RC126] VERIFIED_MEDIA_REFERER_HINT',{mediaHost:source.hostname,referrerHost:frame.hostname});
        }
@@ -1507,7 +1965,7 @@ const hibRc133ResolveMedia=(msg,sender)=>{
       const captions=msg.rc276Bridge?null:await hibExtractObservedVtt(popupVtt,target.href,[...popupDomCaptions],probe);
       if(captions)result.subtitles=captions;
       console.info('[HIB RC105] POPUP_VTT_HANDOFF',{network:popupVtt.urls.size,dom:popupDomCaptions.size,ready:!!captions});
-      try{hibRc329SubCandidates.set(picked.url,{urls:[...new Set([...popupDomCaptions,...popupVtt.urls])],fonts:[...popupFonts],page:target.href,at:Date.now()});if(hibRc329SubCandidates.size>40)hibRc329SubCandidates.delete(hibRc329SubCandidates.keys().next().value);}catch(_){}
+      try{hibRc329SubCandidates.set(picked.url,{urls:[...new Set([...popupDomCaptions,...popupVtt.urls])],fonts:[...popupFonts],page:target.href,at:Date.now()});if(hibRc329SubCandidates.size>40)hibRc329SubCandidates.delete(hibRc329SubCandidates.keys().next().value);hibSubCandSave(picked.url,hibRc329SubCandidates.get(picked.url));}catch(_){}
       return result;
     }
    }
@@ -1528,7 +1986,7 @@ const hibRc133ResolveMedia=(msg,sender)=>{
     candidateUrl:candidates.length===1?candidates[0].url:null, popupAttempted:true,
     error:'popup discovery exhausted; do not open a legacy background tab'};
    // Saved across popup closure; user can inspect without racing the tab.
-   await browser.storage.local.set({hibRc75LastDiscovery:result}).catch(()=>{});
+   await browser.storage.local.set({hibRc75LastDiscovery:{...result,at:Date.now(),pageHref:target.href}}).catch(()=>{});
    console.log('[HIB TEST RC75] POPUP_DIAGNOSTICS_SAVED',result);
    return result;
   }catch(e){return {...last,ok:false,autoplayErrors:[...errors],autoplayPermission:{status:'not-modified',automaticGrantAvailable:false,requestedOrigin:target.origin},error:String(e)};}
@@ -1541,24 +1999,28 @@ const hibRc133ResolveMedia=(msg,sender)=>{
      hibRc111Handoff=null;hibRc108Busy=false;hibRc111HandoffTimer=null;
     },12000);
    }else hibRc108Busy=false;
+   
+   /* 3.1.149: the scan no longer holds its window for the quality probe (the window was closed under the probe by the scan's own clean-up); the player asks for the probe (hib-quality-probe) */
    if(popupVttListener)browser.webRequest.onBeforeRequest.removeListener(popupVttListener);
    if(popupFontListener)browser.webRequest.onBeforeRequest.removeListener(popupFontListener);
-   if(popupManifestListener)browser.webRequest.onBeforeRequest.removeListener(popupManifestListener);
+   if(popupManifestListener&&!hibQKeep)browser.webRequest.onBeforeRequest.removeListener(popupManifestListener);
+   if(popupManifestHdrListener&&!hibQKeep)browser.webRequest.onHeadersReceived.removeListener(popupManifestHdrListener);
    if(popupMediaListener)browser.webRequest.onBeforeRequest.removeListener(popupMediaListener);
    if(hibPopListener)browser.tabs.onCreated.removeListener(hibPopListener);
-   if(hibGuardProbe!==null)hibScanProbes.delete(hibGuardProbe);
+   try{if(hibPopWin)browser.windows.onCreated.removeListener(hibPopWin);}catch(_){}
+   if(hibGuardProbe!==null&&!hibQKeep)hibScanProbes.delete(hibGuardProbe);
    try{if(hibGuardReg)await hibGuardReg.unregister();}catch(_){}
    hibRc343ScheduleLogWrite();
    if(hibStrayUpd)browser.tabs.onUpdated.removeListener(hibStrayUpd);
    if(hibStrayAct)browser.tabs.onActivated.removeListener(hibStrayAct);
    // The scan tab is closed as soon as the scan ends; the browser then returns to the tab it was opened from.
-   if(popup?.isTab&&hibGuardProbe!==null)await browser.tabs.remove(hibGuardProbe).catch(()=>{});
+   if(popup?.isTab&&hibGuardProbe!==null&&!hibQKeep)await browser.tabs.remove(hibGuardProbe).catch(()=>{});
    // RC119: release the temporary pop-under on success, failure, or cancellation.
    if(msg.rc276Bridge && popup?.id!=null){
       // TEST: retain the actual browser window, independent of the discovery busy lock.
       hibRc276Windows.set(popup.id,{owner:priorTab,pageUrl:target.href,resultAt:Date.now()});
       console.info('[HIB RC276]',{status:'RESOLVER_RETAINED_PENDING_DELIVERY',windowId:popup.id});
-    }else if(popup?.id!=null)await browser.windows.remove(popup.id).catch(()=>{});
+    }else if(popup?.id!=null&&!hibQKeep)await browser.windows.remove(popup.id).catch(()=>{});
    // RC81: Do not activate or re-focus any window/tab on cleanup.
     // The user's focus and active tab are never changed by this resolver.
   }
@@ -1572,7 +2034,7 @@ function hibRc78Format(url) {
  try { const u=new URL(url); const x=u.pathname.toLowerCase();
   if(x.endsWith('.m3u8'))return 'HLS';
   if(x.endsWith('.mpd'))return 'DASH';
-  if(/\.(?:mp4|m4v|webm|ogg)$/.test(x))return x.split('.').pop().toUpperCase();
+  if(/\.(?:mp4|m4v|webm|ogg|mov|mkv)$/.test(x))return x.split('.').pop().toUpperCase();
   return 'HTML5 (extensionless)';
  } catch(_){return 'Unknown';}
 }
@@ -1688,6 +2150,7 @@ const hibRefererListener=d=>{
   const headers=(d.requestHeaders||[]).slice();
   const h=headers.find(x=>x.name.toLowerCase()==='referer');
   if(h)h.value=hint.referrer;else headers.push({name:'Referer',value:hint.referrer});
+  /* HIB 3.1.364: the 3.1.360 cookie header is removed again: it made the file server answer 416 to every video. */
   return {requestHeaders:headers};
  }catch(_){return {};}
 };
@@ -1757,7 +2220,7 @@ browser.webRequest.onBeforeRequest.addListener(d=>{
  if(d.tabId<0)return;
  if(d.type==='main_frame'){hibTabMedia.delete(d.tabId);return;}
  let p;try{p=new URL(d.url).pathname.toLowerCase();}catch(_){return;}
- const kind=/\.m3u8$/.test(p)?'hls':/\.mpd$/.test(p)?'dash':/\.(?:mp4|m4v|webm|ogv)$/.test(p)?'direct':'';
+ const kind=/\.m3u8$/.test(p)?'hls':/\.mpd$/.test(p)?'dash':/\.(?:mp4|m4v|webm|ogv|mov|mkv)$/.test(p)?'direct':'';
  if(!kind)return;
  const list=hibTabMedia.get(d.tabId)||[];
  list.push({url:d.url,kind,t:Date.now()});
@@ -1881,7 +2344,7 @@ let hibRc108BusySince=0;
 setInterval(async()=>{
  try{
   for(const [wid,v] of [...hibRc276Windows.entries()]){
-   if(Date.now()-v.resultAt>20000){try{await browser.windows.remove(wid);}catch(_){}hibRc276Windows.delete(wid);}
+   if(!hibQProbeWins.has(wid)&&Date.now()-v.resultAt>20000){try{await browser.windows.remove(wid);}catch(_){}hibRc276Windows.delete(wid);}
   }
   if(hibRc108Busy&&hibRc108BusySince&&Date.now()-hibRc108BusySince>150000&&!hibRc111Handoff){
    console.warn('[HIB RC346]',{status:'STALE_DISCOVERY_RELEASED'});
@@ -1892,6 +2355,29 @@ setInterval(async()=>{
 },5000);
 const hibRc312AutoplayOk=new Map();
 const hibRc329SubCandidates=new Map();
+/* HIB395_SUB_CANDIDATES_PERSIST: the subtitle files a scan saw were kept in memory only, while the verified video itself is saved to storage. After the
+ * add-on restarted (new build, browser restart) a saved card opened without a new scan and the subtitle list was empty, so a video that had subtitles
+ * played without them. The list is now also saved (newest 60 videos), keyed by the media address WITHOUT its query (signed tokens change every visit). */
+const HIB_SUB_CAND_KEY='hibSubtitleCandidates';
+function hibSubCandKey(u){try{const x=new URL(String(u));return x.origin+x.pathname;}catch(_){return String(u||'');}}
+function hibSubCandSave(url,rec){
+ try{if(!rec||((!rec.urls||!rec.urls.length)&&(!rec.fonts||!rec.fonts.length)))return;
+  const k=hibSubCandKey(url);
+  browser.storage.local.get(HIB_SUB_CAND_KEY).then(v=>{
+   const all=v[HIB_SUB_CAND_KEY]&&typeof v[HIB_SUB_CAND_KEY]==='object'?v[HIB_SUB_CAND_KEY]:{};
+   all[k]={urls:(rec.urls||[]).slice(0,20),fonts:(rec.fonts||[]).slice(0,8),page:rec.page||'',at:Date.now()};
+   const keys=Object.keys(all).sort((a,b)=>(all[b].at||0)-(all[a].at||0));for(const old of keys.slice(60))delete all[old];
+   return browser.storage.local.set({[HIB_SUB_CAND_KEY]:all});
+  }).catch(()=>{});
+ }catch(_){}
+}
+async function hibSubCandGet(url){
+ if(hibRc329SubCandidates.has(url))return hibRc329SubCandidates.get(url);
+ const k=hibSubCandKey(url);
+ for(const [u,rec] of hibRc329SubCandidates)if(hibSubCandKey(u)===k)return rec;
+ try{const v=await browser.storage.local.get(HIB_SUB_CAND_KEY);const rec=v?.[HIB_SUB_CAND_KEY]?.[k];if(rec&&Array.isArray(rec.urls)){console.info('[HIB RC346]',{status:'SUBTITLE_CANDIDATES_FROM_STORAGE',count:rec.urls.length});return rec;}}catch(_){}
+ return null;
+}
 /* RC346 diagnostic (global): while a scan is running or just ended, log every tab / window that appears or takes focus and what opened it,
  * so a focus grab can be traced to its cause (page script, ad, permission helper, ...). */
 let hibTabLogUntil=0;
@@ -1990,7 +2476,7 @@ async function hibRc332FetchSub(url,page,timeoutMs,anyLang){
 browser.runtime.onMessage.addListener((msg)=>{
  if(msg?.type!=='hib-rc332-get-subs')return undefined;
  return (async()=>{
-  const rec=hibRc329SubCandidates.get(msg.url)||{urls:[],page:msg.page||''};
+  const rec=(await hibSubCandGet(msg.url))||{urls:[],page:msg.page||''};
   const bad=/(?:thumb|sprite|storyboard|preview|seek)/i;
   const en=u=>/(?:^|[\/._-])(?:en|eng|english)(?:[\/._-]|$)/i.test(u)?1:0;
   const norm=raw=>{try{const x=new URL(raw,rec.page||msg.url);return x.protocol==='https:'&&!bad.test(x.pathname)?x.href:null;}catch(_){return null;}};
@@ -2064,6 +2550,8 @@ browser.runtime.onMessage.addListener((msg)=>{
 /* RC460: a stream's playlist can load without a Referer while its media files refuse that (hotlink protection answers 401/403/404/410 to the segments only).
  * Look at the first media file the playlist names (following one master -> variant step); if it is refused, the address is flagged so the Referer hook
  * (same-host rule) supplies the page that verified it for the whole stream. */
+/* HIB395: pathname of an address, '' when it is not one (used by the autoplay stream-grace check). */
+function hibUrlPath(u){try{return new URL(String(u)).pathname;}catch(_){return '';}}
 /* RC495: is a stream manifest (DASH .mpd / HLS .m3u8) really usable? The manifest must load and look like one, and its first media piece (the init segment of a DASH
  * template, or the first segment of an HLS playlist) must answer. Used by the scan to accept a manifest that is verified as reachable, without waiting for the
  * page's own player to get going (some players need 10-40 s of ads / clicks / slow starts before they move). Generic; any failure simply means 'not accepted early'. */
@@ -2132,13 +2620,13 @@ browser.runtime.onMessage.addListener((msg)=>{
    /* RC465: 401/403 after the Referer retry is NOT 'dead': hosts behind a DDoS guard / session cookie refuse a request made outside the page and still serve the player's own (saved cards were dropped and re-scanned in a loop). Expired signatures are caught by hibUrlExpired (stale) instead. */
    console.info('[HIB RC346]',{status:'CACHED_URL_CHECK',alive:ok,http:r.status,host:u.hostname});
    return {alive:ok,status:r.status,reason};
-  }catch(e){clearTimeout(t);console.info('[HIB RC346]',{status:'CACHED_URL_CHECK',alive:true,error:String(e)});return {alive:true,error:String(e)};/* RC450: a failed check never discards a saved card */}
+  }catch(e){clearTimeout(t);console.info('[HIB RC346]',{status:'CACHED_URL_CHECK',alive:true,error:String(e)});return {alive:null,error:String(e),reason:'verification-inconclusive'};/* RC450: a failed check never discards a saved card */}
  })();
 });
 
 async function hibRc321EnsureNoScanWindows(){
  const ids=new Set();
- for(const [wid,v] of [...hibRc276Windows.entries()]){ids.add(wid);hibRc276Windows.delete(wid);}
+ for(const [wid,v] of [...hibRc276Windows.entries()]){if(hibQProbeWins.has(wid))continue;ids.add(wid);hibRc276Windows.delete(wid);}
  for(const [key,pr] of [...hibRc293Owned.entries()]){try{const w=await pr;if(w?.id!==undefined)ids.add(w.id);}catch(_){}hibRc293Owned.delete(key);}
  let closed=0;
  for(const id of ids){
@@ -2164,7 +2652,7 @@ browser.runtime.onMessage.addListener((msg,sender)=>{
   if(!item || item.owner!==sender?.tab?.id || item.url!==msg.url)return Promise.resolve({ok:false,error:'unmatched verified source acknowledgment'});
   // Do not consume the token until the owned resolver actually closes.
   return (async()=>{
-   const matching=[...hibRc276Windows.entries()].filter(([id,v])=>v.owner===item.owner&&v.pageUrl===item.pageUrl).map(([id])=>id);
+   const matching=[...hibRc276Windows.entries()].filter(([id,v])=>v.owner===item.owner&&v.pageUrl===item.pageUrl&&!hibQProbeWins.has(id)).map(([id])=>id);
    if(!matching.includes(item.windowId))matching.push(item.windowId);
    let closed=0,errors=[];
    for(const id of matching){
@@ -2186,6 +2674,8 @@ browser.runtime.onMessage.addListener((msg,sender)=>{
  const owner=sender.tab.id;
  let requestUrl;
  try{requestUrl=new URL(msg.pageUrl).href;}catch{return Promise.resolve({error:'Invalid media page URL',sources:[]});}
+ /* 3.1.155: the address IS a media file: there is no page to open and scan. Opening a scan window on it showed an empty window for a second (and left it open when the file was dead). */
+ try{if(/[.](?:mp4|m4v|mov|mkv|webm|ogv|m3u8|mpd)$/i.test(new URL(requestUrl).pathname)){console.info('[HIB 3.1.155]',{status:'DIRECT_MEDIA_NOT_SCANNED',url:requestUrl.slice(-60)});return Promise.resolve({error:'direct media file: nothing to scan',reason:'source-down',sources:[]});}}catch(_){}
  const requestKey=owner+'|'+requestUrl;
  if(hibPermTab!==null)return Promise.resolve({error:'Video probe busy (permission tab open)',busy:true,sources:[]});
  if(hibRc279ActivePromise){
@@ -2201,10 +2691,13 @@ browser.runtime.onMessage.addListener((msg,sender)=>{
   catch(e){return {error:String(e),sources:[]};}
   await hibRc321EnsureNoScanWindows();
   console.info('[HIB RC276]',{status:'LEGACY_CORE_ENTERED',page:target.href});
+  const hibScanT0=Date.now();
   let original=await hibRc133ResolveMedia({type:'hib-test-global-rendered-media',pageUrl:target.href,rc276Bridge:true,knownSource:msg.knownSource},sender);
+  console.info('[HIB 3.1.114]',{status:'RESOLVE_PASS',pass:1,elapsedMs:Date.now()-hibScanT0,ok:!!original?.ok,verified:!!original?.verified,error:String(original?.error||'').slice(0,100)||null,autoplay:original?.autoplayPermission?.status||null,busy:!!original?.busy,landing:!!original?.landing});
   if(original?.autoplayPermission&&['allowed-after-close','recheck-after-close'].includes(original.autoplayPermission.status)){
    console.info('[HIB RC108]',{status:'RESUME_DISCOVERY_AFTER_PERMISSION',after:original.autoplayPermission.status});
    original=await hibRc133ResolveMedia({type:'hib-test-global-rendered-media',pageUrl:target.href,rc276Bridge:true,permissionRetry:true},sender);
+   console.info('[HIB 3.1.114]',{status:'RESOLVE_PASS',pass:2,why:'autoplay-permission-retry',elapsedMs:Date.now()-hibScanT0,ok:!!original?.ok,verified:!!original?.verified,error:String(original?.error||'').slice(0,100)||null,autoplay:original?.autoplayPermission?.status||null,busy:!!original?.busy,landing:!!original?.landing});
   }
   if(original?.busy)return {busy:true,error:original.error||'busy',sources:[]};
   if(original?.autoplayPermission?.status==='site-allow-required'&&!original.ok){console.info('[HIB RC346]',{status:'AUTOPLAY_NOT_ALLOWED_APOSTROPHE'});original={...original,landing:true,reason:'autoplay-blocked'};}
@@ -2212,16 +2705,16 @@ browser.runtime.onMessage.addListener((msg,sender)=>{
   // RC297: the resolver window has done its job the moment the resolver returns (verified, landing page or failure):
   // close it now instead of keeping it open and playing in the background.
   for(const [wid,v] of [...hibRc276Windows.entries()]){
-   if(v.owner===owner&&v.pageUrl===target.href){try{await browser.windows.remove(wid);}catch(_){}hibRc276Windows.delete(wid);}
+   if(!hibQProbeWins.has(wid)&&v.owner===owner&&v.pageUrl===target.href){try{await browser.windows.remove(wid);}catch(_){}hibRc276Windows.delete(wid);}
   }
-  if(original?.landing){console.info('[HIB RC297]',{status:'LANDING_REPORTED_POPUP_CLOSED',reason:original.reason||'landing',page:target.href});return {landing:true,reason:original.reason||'landing',sources:[],error:null};}
+  if(original?.landing){console.info('[HIB RC297]',{status:'LANDING_REPORTED_POPUP_CLOSED',reason:original.reason||'landing',page:target.href});return {landing:true,reason:original.reason||'landing',sources:[],error:null,landingDiag:original.landingDiag||null};}
   console.info('[HIB RC276]',{status:'LEGACY_CORE_RETURNED',ok:!!original?.ok,verified:!!original?.verified,url:original?.url||null,error:original?.error||null,retainedWindow:retained?.[0]??null});
   if(!(original?.ok&&original?.verified&&/^https?:\/\//.test(original.url||''))){
    return {error:original?.error||'Legacy resolver did not verify a source',sources:[],frames:original?.framesExamined||0,observations:original?.diagnosticSnapshots||[],autoplayPermission:original?.autoplayPermission||null};
   }
   const token='hib276-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2);
   if(retained)hibRc276AckPending.set(token,{owner,url:original.url,windowId:retained[0],pageUrl:target.href});
-  return {sources:[{url:original.url,kind:'verified-media',format:original.mediaFormat||'legacy',frame:String(original.candidates?.[0]?.frame||'')}],playbackVerified:!!retained,resultToken:retained?token:null,detectedEngine:original.rc150DetectedEngine||original.engine||null,frames:original.framesExamined||0,observations:original.diagnosticSnapshots||[],subtitles:original.subtitles||null};
+  return {sources:[{url:original.url,kind:'verified-media',format:original.mediaFormat||'legacy',frame:String(original.candidates?.[0]?.frame||'')}],sourceVerified:true,playbackVerified:!!retained&&!(original.sourceOnlyVerified&&original.playbackUnverified),resultToken:retained?token:null,detectedEngine:original.rc150DetectedEngine||original.engine||null,frames:original.framesExamined||0,observations:original.diagnosticSnapshots||[],subtitles:original.subtitles||null};
  })().catch(e=>{console.error('[HIB RC276] LEGACY_CORE_FAILED',String(e));return {error:String(e),sources:[]};});
  hibRc276Active=task;
  hibRc279ActiveKey=requestKey;
@@ -2247,16 +2740,39 @@ browser.runtime.onMessage.addListener((message,sender)=>{
 
 
 /* RC346: toolbar "Clear HIB video cache" + a clean video cache on every load of the add-on */
+async function hib346ClearVideoCache(){
+ try{await browser.storage.local.remove(['hibRc291VerifiedEpisodeMedia']);}catch(_){}
+ try{hibRc329SubCandidates.clear();hibRc312AutoplayOk.clear();}catch(_){}
+ let n=0;
+ try{for(const t of await browser.tabs.query({})){try{await browser.tabs.sendMessage(t.id,{type:'hib-rc346-clear-cache-page'});n++;}catch(_){}}}catch(_){}
+ // HIB349_CLEAR_ALL: the RC369 replay cache is IndexedDB under the extension's own
+ // origin, so neither Firefox's "clear cache"/"clear cookies and site data" nor the
+ // page-side clear above ever touched it; this button is the only way to empty it.
+ let disk={ok:true,cachedBytes:0};
+ try{disk=await hib369Cache.clearAll();}catch(e){disk={ok:false,error:String(e)};}
+ console.info('[HIB RC346]',{status:'VIDEO_CACHE_CLEARED',tabs:n,disk});
+ return {ok:true,tabs:n,diskBytesCleared:disk.cachedBytes||0};
+}
 browser.runtime.onMessage.addListener((msg)=>{
  if(msg?.type!=='hib-rc346-clear-cache')return undefined;
- return (async()=>{
-  try{await browser.storage.local.remove(['hibRc291VerifiedEpisodeMedia']);}catch(_){}
-  try{hibRc329SubCandidates.clear();hibRc312AutoplayOk.clear();}catch(_){}
-  let n=0;
-  try{for(const t of await browser.tabs.query({})){try{await browser.tabs.sendMessage(t.id,{type:'hib-rc346-clear-cache-page'});n++;}catch(_){}}}catch(_){}
-  console.info('[HIB RC346]',{status:'VIDEO_CACHE_CLEARED',tabs:n});
-  return {ok:true,tabs:n};
- })();
+ return hib346ClearVideoCache();
 });
+// HIB351_HISTORY_CLEAR: Firefox's "Clear cookies and site data" / "clear cache"
+// controls never reach extension-private storage (RC369's IndexedDB, the
+// CacheStorage media-reference cache), no matter what the user checks - that's
+// a platform limitation, not something an add-on can opt into. "Clear Recent
+// History" (with browsing history included) is the one user-initiated clear
+// Firefox tells an extension about, so ride that one: when it fires, clear
+// HIB's own video cache too, so at least that specific user action does what
+// it looks like it should.
+// HIB352_PARTIAL_HISTORY: Firefox only sets allHistory:true for a full
+// "Everything" clear; a time-ranged clear ("Last hour", "Last four hours", …)
+// fires this same event with allHistory:false and a urls[] list instead - the
+// far more common case in practice. Clearing HIB's own cache is cheap and
+// harmless to repeat, so react to every onVisitRemoved, not just the rare
+// all-history one.
+/* HIB 3.1.359: the history hook that cleared the video cache on EVERY removed visit (3.1.351/352) is gone. Firefox/Floorp report removed visits for
+ * routine history trimming, so cached episodes disappeared without the user clearing anything. The cache is now only cleared by the
+ * toolbar "Clear HIB video cache" button. */
 /* RC449: the verified-video cache is kept across browser restarts (entries expire by age / address expiry); only the toolbar button clears it. */
 /* ===== END VIDEO SECTION - BACKGROUND (video parts of background.js) - VIDEO FINAL (RC507) ===== */

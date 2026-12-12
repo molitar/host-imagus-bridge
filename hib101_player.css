@@ -1,6 +1,6 @@
-html,body{margin:0;width:100%;height:100%;background:#000;color:#fff;font:12px system-ui,sans-serif}*{box-sizing:border-box}#player{position:relative;width:100%;height:100%;background:#000;display:flex;flex-direction:column}video{width:100%;height:calc(100% - 42px);min-height:0;object-fit:contain;background:#000}#controls{display:flex;align-items:center;gap:7px;height:42px;padding:5px 9px;background:#202026;color:white}button{background:transparent;color:white;border:0;cursor:pointer;font-size:17px;padding:4px}button:focus-visible,input:focus-visible{outline:2px solid #9cf;outline-offset:2px}#seek{min-width:20px;flex:1}#volume{width:76px;flex:0 0 76px}output{min-width:34px;text-align:right;font-variant-numeric:tabular-nums}#current,#duration{font-variant-numeric:tabular-nums}#message{position:absolute;top:8px;left:8px;max-width:calc(100% - 16px);padding:5px 8px;border-radius:4px;background:#17171ccc;pointer-events:none}#message:empty{display:none}input{accent-color:#c5deff}
-video::cue{font-size:170%;font-family:Arial,sans-serif;color:rgba(255,255,255,.97);background-color:rgba(0,0,0,.42);text-shadow:0 1px 2px rgba(0,0,0,.95),0 0 1px #000}
-#message{z-index:2}#controls{flex-shrink:0}
+html,body{margin:0;width:100%;height:100%;background:#000;color:#fff;font:12px system-ui,sans-serif}*{box-sizing:border-box}#player{position:relative;width:100%;height:100%;background:#000;display:flex;flex-direction:column}video{width:100%;height:calc(100% - 42px);min-height:0;object-fit:contain;background:#000}#controls{display:flex;align-items:center;gap:7px;height:42px;padding:5px 9px;background:#202026;color:white}button{background:transparent;color:white;border:0;cursor:pointer;font-size:17px;padding:4px}button:focus-visible,input:focus-visible{outline:2px solid #9cf;outline-offset:2px}#seek{min-width:20px;flex:1}#volume{width:76px;flex:0 0 76px}#boost{width:56px;flex:0 0 56px}output{min-width:34px;text-align:right;font-variant-numeric:tabular-nums}#current,#duration{font-variant-numeric:tabular-nums}#message{position:absolute;top:8px;left:8px;max-width:calc(100% - 16px);padding:5px 8px;border-radius:4px;background:#17171ccc;pointer-events:none}#message:empty{display:none}input{accent-color:#c5deff}
+video::cue{font-size:170%;font-family:Arial,sans-serif;font-weight:600;color:rgba(255,255,255,.98);background-color:transparent;text-shadow:1px 0 0 #171717,-1px 0 0 #171717,0 1px 0 #171717,0 -1px 0 #171717,1px 1px 0 #171717,-1px -1px 0 #171717,1px -1px 0 #171717,-1px 1px 0 #171717,0 2px 3px rgba(0,0,0,.72)}
+#message{z-index:2;white-space:pre-line}#controls{flex-shrink:0}
 #player video{height:100%}#controls{position:absolute;bottom:0;left:0;right:0;z-index:3;background:rgba(32,32,38,var(--hib-bar-alpha,.7));transition:opacity .25s ease,visibility .25s ease}#player.hib-controls-idle #controls{opacity:0;visibility:hidden;pointer-events:none}#captions:disabled{opacity:.45;cursor:not-allowed}
 
 #captionSmaller,#captionLarger{font-size:12px;min-width:23px;padding:4px 1px}#captionSmaller:disabled,#captionLarger:disabled{opacity:.4}
@@ -30,3 +30,114 @@ video::cue{font-size:170%;font-family:Arial,sans-serif;color:rgba(255,255,255,.9
 #bufferedRange .bseg{min-width:4px;}#bufferedRange .bseg.fc{background:#58a583;}
 /* 3.0.1: the volume percentage sits right next to the volume bar (value AFTER the slider, left-aligned: it used to float 50 px away, right-aligned in a wide box) */
 #volumeLabel{text-align:left;min-width:30px;margin-left:-3px}
+
+/* 3.1.179: audio boost indicator, no control or gain changes. */
+#boostIcon{display:inline-flex;align-items:center;justify-content:center;flex:0 0 24px;width:24px;height:24px;line-height:1;cursor:help}#boostIcon svg{display:block;width:24px;height:24px;overflow:visible}#boostIcon .boostBolt{fill:#909090}#boostIcon[data-active="true"] .boostBolt{fill:#ffda35}
+
+/* HIB 3.1.179 CONTRAST TEST: bottom playback chrome only.
+   Improves visibility over bright video at low bar opacity.
+   No dimensions, playback controls, range geometry or opacity changed. */
+#controls button,
+#controls select {
+  border: 1px solid rgba(0,0,0,.58);
+  border-radius: 4px;
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,.055),
+              0 1px 2px rgba(0,0,0,.28);
+  text-shadow: 0 1px 2px rgba(0,0,0,.92);
+}
+#controls #current,
+#controls #duration,
+#controls #volumeLabel,
+#controls #hibAhead,
+#controls output,
+#controls #boostIcon {
+  text-shadow: 0 1px 2px rgba(0,0,0,.98),
+               0 0 3px rgba(0,0,0,.65);
+}
+#controls #boostIcon svg {
+  filter: drop-shadow(0 1px 1px rgba(0,0,0,.9));
+}
+/* Preserve all slider tracks, thumbs and original transparency. */
+
+/* HIB CRISP CACHE TEXT TEST
+   Cache readout only: readable on white and dark video.
+   Override existing inline color and previous shadow rules. */
+#controls #hibAhead {
+  color: #ffffff !important;
+  font-size: 12px !important;
+  font-weight: 500 !important;
+  -webkit-text-stroke: 0 !important;
+  text-shadow: none !important;
+  background: rgba(12, 16, 23, .88) !important;
+  border: 1px solid rgba(255, 255, 255, .18) !important;
+  border-radius: 4px !important;
+  padding: 2px 4px !important;
+  box-shadow: none !important;
+}
+
+/* HIB UNIFORM CONTROL REFINEMENT
+   No changes to seek/volume/boost slider tracks or bar opacity. */
+#controls button:not(#fullscreen) {
+  box-sizing: border-box !important;
+  width: 32px !important;
+  min-width: 32px !important;
+  max-width: 32px !important;
+  height: 32px !important;
+  min-height: 32px !important;
+  max-height: 32px !important;
+  flex: 0 0 32px !important;
+  padding: 0 !important;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1 !important;
+}
+#controls #fullscreen {
+  display: none !important;
+}
+#controls #boostWrap {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex: 0 0 auto;
+  min-width: 0;
+}
+/* HIB395_LEVEL_CUT_AND_BOOST: one level slider, 100% in the middle (marked), quieter to the left, louder to the right. */
+#controls #boostWrap #boost {
+  width: 76px;
+  flex: 0 0 76px;
+  margin: 0;
+}
+#controls #boostWrap { position: relative; }
+#controls #boostWrap::before {
+  content: "";
+  position: absolute;
+  left: 37px;              /* middle of the 76px slider, the first item in the wrap */
+  top: 50%;
+  width: 2px;
+  height: 14px;
+  margin-top: -7px;
+  background: rgba(255,255,255,.8);
+  box-shadow: 0 0 2px rgba(0,0,0,.9);
+  pointer-events: none;
+  z-index: 0;
+}
+#boostIcon[data-mode="cut"] .boostBolt { fill: #6ab8ff; }
+#controls #boostWrap #boostLabel {
+  min-width: 35px;
+  text-align: left;
+  margin: 0;
+}
+/* Informational cache readout: no setting-style black pill. */
+#controls #hibAhead {
+  color: #fff !important;
+  font-size: 12px !important;
+  font-weight: 500 !important;
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  padding: 0 !important;
+  box-shadow: none !important;
+  text-shadow: none !important;
+  -webkit-text-stroke: .65px #16191e !important;
+}

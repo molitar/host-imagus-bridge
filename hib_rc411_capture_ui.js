@@ -6,7 +6,7 @@
  * window (unified_player.js openCaptured). This script is the same front door HIB uses for every other video:
  *
  *   1. HOVER     over the page's playable preview (a <video> playing a blob: address) for the HOVER TIME set in the toolbar popup
- *                (storage hibHoverVideoDelaySeconds, 1-10 s, default 2).
+ *                (storage hibHoverVideoDelaySeconds, 1-10 s, default 3).
  *   2. SPINNER   appears on the video while HIB checks that it holds what it needs: captured segments of this tab (an initialisation
  *                segment is what the segment player needs to start). The capture itself is already running: it began when the page
  *                started playing, so the spinner only waits for the first segments if the video was only just started.
@@ -40,7 +40,7 @@
   const POLL_MS = 700;                     // how often the spinner re-checks for captured segments
   const GIVE_UP_MS = 25000;                // stop waiting (and remove the spinner) if nothing was captured by then
   const DELAY_KEY = 'hibHoverVideoDelaySeconds';
-  let delaySec = 2;                        // hover time; kept in sync with the toolbar setting
+  let delaySec = 3;                        // hover time; kept in sync with the toolbar setting
 
   /* ---- helpers ------------------------------------------------------------------------------------------------------------ */
 
@@ -69,8 +69,18 @@
       }
     }
     if (isTop && document.elementsFromPoint) {
+      /* HIB394_SKIP_AD_OVERLAY_IFRAME: elementsFromPoint lists elements TOPMOST first. A same-size ad/tracking iframe stacked
+       * directly over the real embed (common on ad-heavy aggregator pages: a full-card overlay iframe for a popup/affiliate
+       * network, sized to match the player it sits on) used to win here just by being first, so the outline - and the right-click
+       * - landed on the ad instead of the player underneath. Any iframe whose own address names a known ad/affiliate network is
+       * skipped; the loop keeps looking further down the stack for the real one. Generic by address keyword, not by site. */
+      const looksLikeAdIframe = el => {
+        try { return /(?:adshow|adserver|doubleclick|googlesyndication|imasdk|exoclick|trafficjunky|juicyads|jads\.co|emberglade|clickadu|adsterra|propeller|popcash|popunder|advertis|affiliate|candy\.ai)/i.test(el.getAttribute('src') || ''); }
+        catch (_) { return false; }
+      };
       for (const el of document.elementsFromPoint(e.clientX, e.clientY)) {
         if (el instanceof HTMLIFrameElement && el.isConnected) {
+          if (looksLikeAdIframe(el)) continue;
           const r = el.getBoundingClientRect();
           if (r.width >= 320 && r.height >= 180) return { el, kind: 'iframe' };
         }
@@ -202,8 +212,20 @@
   }
 
   let moveTraces = 0;                      // first few pointer moves are traced (bug reports: shows whether this frame sees the pointer at all)
+  /* HIB395_FRAME_CARD_OWNED: an iframe that is part of a saved (learned) card carries HIB's own capture layer
+   * (.hib-rc394-frame-capture, card_detector.js) and belongs to the hover player: its scan, its "−" mark, its right-click.
+   * This capture UI used to arm on it as well, drawing its own outline and "▶ ready" badge in the same top-right corner,
+   * covering the hover player's mark, and swallowing the right-click. Such iframes are left to the hover player. */
+  function ownedByHoverPlayer(e, t) {
+    try {
+      return isTop && t && t.kind === 'iframe' && !!window.__HIB_HOVER_VIDEO__ &&
+        document.elementsFromPoint(e.clientX, e.clientY).some(x => x.classList && x.classList.contains('hib-rc394-frame-capture'));
+    } catch (_) { return false; }
+  }
+
   function onMove(e) {
-    const t = playerTargetAt(e);
+    let t = playerTargetAt(e);
+    if (ownedByHoverPlayer(e, t)) t = null;
     const v = t && t.el;
     if (moveTraces < 3) { moveTraces++; trace('MOVE', { tag: e.target && e.target.tagName, found: t ? t.kind : null, x: Math.round(e.clientX), y: Math.round(e.clientY) }); }
     if (!v) { cancel(); return; }
@@ -224,6 +246,11 @@
     // A real <video> in the TOP document is owned by hover_video_player.js when it is active (site enabled in HIB, see header).
     // Everything else (video in an iframe, a player iframe seen from the top page, top documents where it is not active) is handled here.
     if (isTop && t.kind === 'video' && window.__HIB_HOVER_VIDEO__) return;
+    /* HIB395_FRAME_CARD_RIGHT_CLICK: an iframe that is part of a saved (learned) card has HIB's own capture layer over it
+     * (.hib-rc394-frame-capture, card_detector.js). That card belongs to the hover player, which has already scanned and
+     * verified it; this capture path used to swallow the right-click first (stopImmediatePropagation) and open its own
+     * "captured segments" window instead - nothing captured, so it showed "could not load". Leave such clicks alone. */
+    if (ownedByHoverPlayer(e, t)) return;
     const v = t.el;
     // The page's context menu must be suppressed synchronously, before any asynchronous check answers.
     e.preventDefault();
@@ -246,7 +273,7 @@
     browser.storage.onChanged.addListener((ch, area) => {          // hover time changed in the popup: follow it live
       if (area !== 'local' || !ch[DELAY_KEY]) return;
       const n = Number(ch[DELAY_KEY].newValue);
-      delaySec = Number.isInteger(n) && n >= 1 && n <= 10 ? n : 2;
+      delaySec = Number.isInteger(n) && n >= 1 && n <= 10 ? n : 3;
     });
     window.addEventListener('pointermove', onMove, { capture: true, passive: true });
     window.addEventListener('pointerdown', onRightClick, true);

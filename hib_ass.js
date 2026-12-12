@@ -8,7 +8,9 @@
   * override is multiplied by `factor` before the renderer gets it. Default 0.7 (the bundled fallback font is wide and the authored sizes looked huge); saved in storage (hibAssScale). */
  let srcText='',factor=0.7;
  const ASS_KEY='hibAssScale';
- try{browser.storage.local.get(ASS_KEY).then(v=>{const f=Number(v&&v[ASS_KEY]);if(Number.isFinite(f)&&f>=0.3&&f<=2.5){factor=f;if(renderer&&srcText)applyScale();}}).catch(()=>{});}catch(_){}
+ let siteFactorSet=false;   // HIB395_SUB_SIZE_PER_SITE: a per-site size, once applied, wins over the global default even if that loads later
+ try{browser.storage.local.get(ASS_KEY).then(v=>{const f=Number(v&&v[ASS_KEY]);if(!siteFactorSet&&Number.isFinite(f)&&f>=0.3&&f<=2.5){factor=f;if(renderer&&srcText)applyScale();}}).catch(()=>{});}catch(_){}
+ function setFactor(f){f=Number(f);if(!Number.isFinite(f)||f<0.3||f>2.5)return factor;siteFactorSet=true;if(Math.abs(f-factor)>0.001){factor=f;applyScale();}return factor;}
  function scaledText(text,f){
   if(Math.abs(f-1)<0.001)return text;
   let inStyles=false,fsIdx=-1;const r=n=>String(Math.round(parseFloat(n)*f*10)/10);
@@ -50,5 +52,5 @@
   available=true;enabled=true;
   return count;
  }
- window.hibAssSubtitles={attach,setPageFonts,step,toggle(){enabled=!enabled;if(renderer){try{renderer.canvasParent.style.display=enabled?'':'none';}catch(e){console.warn('[HIB ASS] toggle',e);}}return enabled;},has(){return available;},clear:dispose};
+ window.hibAssSubtitles={attach,setPageFonts,step,setFactor,factor(){return factor;},toggle(){enabled=!enabled;if(renderer){try{renderer.canvasParent.style.display=enabled?'':'none';}catch(e){console.warn('[HIB ASS] toggle',e);}}return enabled;},has(){return available;},clear:dispose};
 })();

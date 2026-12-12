@@ -9,21 +9,35 @@
   if (window.__hibRedditVideoLoaded || !/(^|\.)reddit\.com$/i.test(location.hostname)) return;
   window.__hibRedditVideoLoaded = true;
   const TAG = "[HIB Reddit video]";
-  const trace = (ev, detail) => { try { browser.runtime.sendMessage({ type: "hib-rc360-log", event: "RC386_IMG_REDDIT_VIDEO_" + ev, detail: Object.assign({ t: Math.round(performance.now()) }, detail || {}) }).catch(() => {}); } catch (e) {} };
+  // Console output follows the extension's own "Diagnostics mode" switch (Tools -> Dev -> hibDiagMode), the
+  // same toggle card_detector.js/card_still_popup.js already use - quiet by default (a page can monkey-patch
+  // console.* to spy on what an extension logs), visible on demand for troubleshooting without editing source.
+  let diagOn = false;
+  try {
+    browser.storage.local.get("hibDiagMode").then(v => { diagOn = !!(v && v.hibDiagMode === true); }).catch(() => {});
+    browser.storage.onChanged.addListener((ch, area) => { if (area === "local" && ch.hibDiagMode) diagOn = ch.hibDiagMode.newValue === true; });
+  } catch (e) {}
+  const trace = (label, obj) => { if (!diagOn) return; try { console.log(TAG, label, obj); } catch (e) {} };
   const EXT = /(^|\.)redgifs\.com$/i;
   let enabled = false;
   /* on = HIB's video setting for this site (Scan Site for Videos / video site, in the toolbar popup or Manage Sites). Off = nothing here; Imagus Reborn handles the videos. */
+  let gateRevision = 0;
   const refresh = async () => {
+    const revision = ++gateRevision;
+    enabled = false;
     try {
-      const d = await browser.storage.local.get(["hibRc139ScanVideoHosts", "enabledSites"]);
-      const norm = h => String(h || "").toLowerCase().replace(/^www\./, "");
-      enabled = Object.entries(d.hibRc139ScanVideoHosts || {}).some(([k, v]) => v === true && /(^|\.)reddit\.com$/.test(norm(k)))
-        || (Array.isArray(d.enabledSites) ? d.enabledSites : []).some(x => /(^|\.)reddit\.com$/.test(norm(typeof x === "string" ? x : x && (x.host || x.domain))));
-    } catch (e) { enabled = false; }
-    trace("READY", { enabled, page: location.pathname.slice(0, 80) });
+      const result = await browser.runtime.sendMessage({
+        type: "hib-rc153-read-activation",
+        host: location.hostname
+      });
+      if (revision === gateRevision)
+        enabled = result?.effectiveVideoEnabled === true;
+    } catch (_) {
+      if (revision === gateRevision) enabled = false;
+    }
   };
   refresh();
-  try { browser.storage.onChanged.addListener((ch, area) => { if (area === "local" && (ch.hibRc139ScanVideoHosts || ch.enabledSites)) refresh(); }); } catch (e) {}
+  try { browser.storage.onChanged.addListener((ch, area) => { if (area === "local" && (ch.hibRc139ScanVideoHosts || ch.enabledSites || ch.siteMediaModes)) refresh(); }); } catch (e) {}
 
   const POST = '.thing[data-fullname^="t3_"], [data-fullname^="t3_"], shreddit-post, [id^="t3_"]';
   const MEDIA = 'video, shreddit-player, shreddit-player-2, img, a.thumbnail, .thumbnail, .expando-button, [slot="post-media-container"], [slot="thumbnail"], .media-preview-content, .expando';
@@ -49,29 +63,35 @@
   }
   /* a RedGIFs link -> its mp4, through the background (RedGIFs' API) */
   async function external(link, title) {
+    if (!enabled) return null;
     let host = ""; try { host = new URL(link).hostname; } catch (e) { return null; }
     if (!EXT.test(host)) return null;
     try {
       const r = await browser.runtime.sendMessage({ type: "hib-redgifs-source", url: link });
       trace("REDGIFS", { link: String(link).slice(0, 120), ok: !!(r && r.ok), error: r && r.error, file: r && r.url ? String(r.url).slice(0, 120) : "" });
+      if (!enabled) return null;
       return r && r.ok && r.url ? { hls: "", dash: "", mp4: r.url, title: String(title || ""), ref: "https://www.redgifs.com/" } : null;
     } catch (e) { trace("REDGIFS", { link: String(link).slice(0, 120), error: String(e).slice(0, 100) }); return null; }
   }
   async function load(id) {
+    if (!enabled) return null;
     if (cache.has(id)) return cache.get(id);
     let res = null;
     const kid = x => x && x.data && x.data.children && x.data.children[0] && x.data.children[0].data;
     for (const path of ["/by_id/t3_" + id + ".json?raw_json=1", "/comments/" + id + ".json?raw_json=1"]) {
+      if (!enabled) return null;
       try {
         const r = await fetch(location.origin + path, { credentials: "include" });
+        if (!enabled) return null;
         if (!r.ok) continue;
         const j = await r.json();
+        if (!enabled) return null;
         const d = kid(j) || (Array.isArray(j) ? kid(j[0]) : null);
         if (d) { res = streams(d) || await external(d.url_overridden_by_dest || d.url || "", d.title); break; }
       } catch (e) {}
     }
+    if (!enabled) return null;
     cache.set(id, res);
-    console.info(TAG, "POST", id, res ? { hls: !!res.hls, dash: !!res.dash, mp4: !!res.mp4 } : "not a Reddit-hosted / RedGIFs video");
     trace("POST", { id, hls: !!(res && res.hls), dash: !!(res && res.dash), mp4: !!(res && res.mp4) });
     return res;
   }
@@ -109,15 +129,7 @@
       for (const p of th.querySelectorAll("shreddit-player, shreddit-player-2")) { const v = p.shadowRoot && p.shadowRoot.querySelector("video"); if (v) v.pause(); }
     } catch (e) {}
   }
-  window.addEventListener("contextmenu", ev => {          /* why a right-click on a Reddit post picture was left alone (diagnostics only) */
-    try {
-      if (ev.shiftKey || targetOf(ev)) return;
-      const path = typeof ev.composedPath === "function" ? ev.composedPath() : [ev.target];
-      const th = path.find(el => el instanceof Element && el.matches && el.matches(POST));
-      if (th) console.info(TAG, "right-click left alone", { enabled, id: idOf(th), domain: domainOf(th), postType: th.getAttribute("post-type") || "", known: cache.has(idOf(th)) ? !!cache.get(idOf(th)) : "no", on: String(ev.target && ev.target.tagName).toLowerCase() });
-      if (th) trace("IGNORED", { enabled, id: idOf(th), domain: domainOf(th), postType: th.getAttribute("post-type") || "", cached: cache.has(idOf(th)) ? !!cache.get(idOf(th)) : "no", on: String(ev.target && ev.target.tagName).toLowerCase() });
-    } catch (e) {}
-  }, true);
+
   /* the hover scan of HIB (hover_video_player.js) asks here first: a card whose video file is already known needs no hidden scan tab */
   window.__hibExternalSource = async (el, destination) => {
     if (!enabled) return null;
@@ -143,18 +155,21 @@
   }
   window.addEventListener("contextmenu", async ev => {
     const t = targetOf(ev);
-    if (!t) return;
+    if (!t) {
+      trace("RIGHT_CLICK_IGNORED", { enabled, reason: !enabled ? "video not enabled for this site" : "not a recognized video post/area" });
+      return;
+    }
     ev.preventDefault(); ev.stopPropagation();
     hideImagus(6000);
     trace("RIGHT_CLICK", { id: t.id, markup: markup(t.th), known: cache.has(t.id) });
     const s = await load(t.id);
-    if (!s) { console.info(TAG, "NO_VIDEO", t.id); return; }
+    if (!enabled) return;
+    if (!s) return;
     const open = window.__hibUnifiedPlayerOpen;
     if (typeof open !== "function") { console.warn(TAG, "PLAYER_MISSING"); toast("HIB: the player is not available on this page"); return; }
     const pick = s.hls ? { url: s.hls, format: "hls" } : s.dash ? { url: s.dash, format: "dash" } : { url: s.mp4, format: undefined };
     pauseVideos(t.th);
     const ok = open({ url: pick.url, format: pick.format, title: s.title || document.title, site: location.hostname, observedSource: true, destination: location.origin + "/comments/" + t.id + "/" });
-    console.info(TAG, ok ? "PLAYER_OPENED" : "PLAYER_REJECTED", pick.format || "mp4", pick.url.slice(0, 120));
     trace(ok ? "PLAYER_OPENED" : "PLAYER_REJECTED", { format: pick.format || "mp4", url: pick.url.slice(0, 160) });
   }, true);
   /* learn whether a post is a Reddit video before the right-click (the first right-click then needs no wait) */
@@ -166,17 +181,8 @@
       if (!th) return;
       const id = idOf(th);
       if (!id || id === hoverId || cache.has(id) || markup(th) === false) return;
-      hoverId = id; setTimeout(() => { if (hoverId === id) load(id); }, 250);
+      hoverId = id; setTimeout(() => { if (enabled && hoverId === id) load(id); }, 250);
     } catch (e) {}
   }, true);
-  console.info(TAG, "ready");
-  /* the HIB gallery script belongs in every Reddit page that is an image site: if it is not here (page opened before the site was added / before the registrations after an update), put it in now */
-  setTimeout(async () => {
-    try {
-      if (typeof window.__hibImgCollect === "function") { console.info(TAG, "gallery script: present"); return; }
-      const r = await browser.runtime.sendMessage({ type: "hib-img-ensure" });
-      console.info(TAG, "gallery script: was NOT in this page ->", JSON.stringify(r));
-      trace("GALLERY_SCRIPT", r || {});
-    } catch (e) { console.info(TAG, "gallery script check failed", String(e).slice(0, 100)); }
-  }, 3500);
+
 })();

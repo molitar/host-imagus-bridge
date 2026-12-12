@@ -64,7 +64,12 @@
       }
       add(largest(img), img);
     }
-    for (const a of document.querySelectorAll("a.fileThumb[href], a.image-link[href], a[data-fancybox][href], a[data-lightbox][href]")) add(a.getAttribute("href"), a.querySelector("img") || a);
+    /* HIB 3.1.330: id="highres"/id="original" is a separate, standalone link (its own "Original:"
+     * label, not wrapping the displayed <img>) on several gallery-style sites - a generic markup
+     * convention like the others already listed here, not a site-specific rule. Without it, a page
+     * that shows a reduced-size <img> and puts the true original only behind this kind of link was
+     * invisible to this collector entirely. */
+    for (const a of document.querySelectorAll("a.fileThumb[href], a.image-link[href], a[data-fancybox][href], a[data-lightbox][href], a[id=\"highres\"][href], a[id=\"original\"][href]")) add(a.getAttribute("href"), a.querySelector("img") || a);
     if (!items.length) { const m = document.querySelector('meta[property="og:image"], meta[name="twitter:image"]'); if (m) add(m.content, null); }
     return withElements ? items : { urls: items.map(i => i.url), title: document.title || "", ready: document.readyState };
   };

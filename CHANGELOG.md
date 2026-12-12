@@ -1,5 +1,61 @@
 # Changelog
 
+## 3.1.394 — pre-release: plays almost any file, audio level, sieves, FFmpeg Companion (upgrades 3.1.0; same add-on ID, same name)
+
+Installs over 3.1.0 and keeps your settings. **Pre-release:** not signed by Mozilla yet, see [Installing a Preview Build](https://github.com/molitar/host-imagus-bridge/wiki/Installing-a-Preview-Build).
+
+### Permissions
+* **history** (new): HIB's own caches are emptied when you clear browsing history in Firefox, including time-ranged clears.
+* **clipboardWrite** (new): the Capture Diagnostics buttons copy their report to the clipboard.
+* **nativeMessaging** (new, **optional**): only asked for if you install the optional FFmpeg companion. Nothing changes without it.
+* HIB no longer injects scripts on every site. It only loads its image scripts on sites marked as image sites, and its video scripts on sites marked as video sites.
+
+### New features
+
+### Video player
+* **Plays almost any file.** HEVC/H.265 video (MP4, MOV, MKV) plays when the browser cannot decode it, with a software fallback. Dolby Vision files use the graphics card when it can. Sound in AC-3, E-AC-3, DTS and PCM now plays (the browser cannot do these by itself).
+* **Plain videos on any page** (a `<video>` with a file address) open in the HIB player with a right-click, including the page's own player with its controls.
+* **Hide** setting in the player's title bar: how many seconds before the control bar hides.
+* **Resolution switch keeps your place.** Choosing another resolution continues at the same time instead of restarting. Quality lists are read from the site's own player and quality menu, and your *Preferred Quality* (Tools, or per site in Manage Sites) is applied. The playing resolution is always shown.
+* **Audio level control:** the old boost slider is now centred at 100%. Drag left to turn a loud site down (to 1%), drag right to boost (to 400%). The middle snaps back to 100%; double-click to reset.
+* **Subtitles:** the size you set is remembered per site. Found subtitle tracks survive an add-on restart. A− / A+ are greyed out when the subtitles are burned into the picture.
+* **Download as one MKV file** (with the optional FFmpeg companion): video, sound and the subtitles you have loaded in one file, named after the episode and site.
+* **"Needs HIB" badges** on page videos: a small mark shows when the browser cannot play the picture or the sound itself (or the file is very heavy, or stalls in the page's player), and whether HIB will play it or offer a download. Videos the browser plays fine get no badge.
+
+### Cards and scanning
+* **Faster scans** (about 5 seconds on most sites), with a quicker "this page has no video of its own" decision.
+* The scan window closes **pop-ups and pop-unders** that a site opens during a scan.
+* New kinds of cards are found: button cards, carousels, player frames (iframes) and plain videos.
+* **Card picker:** drag the picker window, preview detected cards, *Undo card type*, and a confirm box before *Clear*.
+* **Saved card types ignore highlight styling** (for example the red frame a site puts on the newest episode), so all episode cards keep working when the highlight moves.
+
+### Pictures and gallery
+* **Imagus Reborn sieves can be imported** (Tools → Image Sieve Rules) so new sites can be supported without changing HIB.
+* **New picture viewer:** stays centred, zooms from the centre, shows the title and picture size, full-screen and close buttons in the corner, and hold right-click to reset zoom. It waits until the full-size picture is found instead of showing a smaller one first.
+* Reddit single pictures and GIFs open in HIB.
+* Image hosts: fixes for ImageTwist, pixhost, ouo.io (now ouo.press), Getchu and DLsite (video as the last gallery slot, correct product categories).
+
+### Settings and safety
+* **Automatic settings backup** to a bookmark folder: once a day and after your site list or card rules change. The newest 40 are kept, and an empty site list is never saved over a good backup.
+* **Clear HIB video cache** now really empties the disk cache. Cache entries last 3 hours instead of 24.
+* **Capture Diagnostics** buttons for the player, cards and pictures copy a report you can paste into a bug report.
+
+### Bug fixes
+* The gallery no longer opens on top of the video player when both react to the same right-click, even when the gallery search finishes later.
+* A right-click on a page's own `<video controls>` opens the HIB player (Firefox sends no button-down event there).
+* Advert clips are no longer taken as the episode. Videos playing a minute or more are never treated as banners, and a much shorter clip beside a long one is skipped.
+* Servers that answer "too many requests" (HTTP 429) get fewer connections and a pause instead of being treated as dead.
+* Learned video cards no longer show the video's fallback text ("your browser doesn't support…") as their title.
+* Preview freezing no longer pauses the page's own player.
+* Large WebM files that hit a decode error recover by asking for a fresh address.
+* Viewer toolbar no longer moves or resizes when you zoom.
+* The import button for sieves works (use the link to open Tools in its own tab for the file picker).
+* Many smaller fixes to the hover spinner, the "−" cached mark, and ImageTwist spinners that never cleared.
+
+### Known limits
+* The FFmpeg companion is a separate, optional download.
+* Very high resolution HEVC (4K/8K) in software can be slower than real time; graphics-card decoding is used when available.
+
 ## 3.1.0 — a better gallery and video player (upgrades 3.0.3; same add-on ID, same name)
 
 This version also contains 3.0.3 (which was published on GitHub only) and every change up to the 3.0.7 test builds. It installs over 3.0.x; your settings are kept. **No new permissions.**

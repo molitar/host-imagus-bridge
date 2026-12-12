@@ -1,3 +1,24 @@
+
+/* HIB 3.1.292: One-time per-page removal of obsolete media-only storage.
+ * Site card definitions/rules and unrelated website data are untouched. */
+(() => {
+  try {
+    const old = ['hib253DlsiteGalleryV1:', 'hib272ImageTwistReadyV1:', 'hib283GetchuGalleryV1:'];
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const key = localStorage.key(i);
+      if (key && old.some(prefix => key.startsWith(prefix))) localStorage.removeItem(key);
+    }
+  } catch (_) {}
+})();
+
+/* HIB 3.1.277: Exact configured image-host domain or label-boundary subdomain.
+ * Never assume CDN server prefixes. Do not weaken path/protocol/content checks. */
+function hib277HostMatches(host, base) {
+  const h = String(host || "").toLowerCase().replace(/\.$/, "");
+  const b = String(base || "").toLowerCase();
+  return h === b || h.endsWith("." + b);
+}
+
 /* ===== START IMAGE SECTION - WRAPPED-IMAGE OPENING, PAGE SIDE (hib_img_content.js) =====
  * Brought in from Host_Imagus_Bridge_v2.1.5 (content.js) for IMAGE pages such as https://sukebei.nyaa.si/view/<id> whose thumbnails link to image-host
  * "wrapper" pages (imgpv, ouo.io chains, imagetwist, turboimg / imagehost, xxpics, DLsite galleries and generic wrapper pages).
@@ -13,6 +34,17 @@
  * (502-504, 520-530, e.g. imagetwist "522 connection timed out") or does not answer at all, the link gets a small red "site down" tag (tooltip: the status)
  * and data-hib-site-down="1", so a dead image host is not mistaken for a HIB failure. The wrapper below only observes the answer; it changes nothing else. */
 (() => {
+  /* The "is the external wrapper host down" probe below was built for sites like sukebei.nyaa.si,
+   * where an occasional hover lands on a dead third-party image-host wrapper. On reddit.com nearly
+   * EVERY thumbnail is already a link to a different first-party-ish host (i.redd.it, preview.redd.it,
+   * b/a.thumbs.redditmedia.com, redgifs.com, external-preview.redd.it ...), so the mouseover listener
+   * was firing a real background probe request for practically every thumbnail a normal scroll passed
+   * the mouse over - a burst of automated-looking traffic that is exactly what gets an IP rate-limited/
+   * banned. Reddit never needs this feature: a dead redgifs link on an actual video post is already
+   * detected the right way, through RedGifs' own API (hib_reddit_video.js), not by probing the wrapper
+   * page's HTTP status on hover. The sendMessage wrap below (isDown cache, RC386 trace) stays active -
+   * it only runs on an actual hib-v2-resolve-* call, which is rare and worth keeping cached. */
+  const onReddit = /(^|\.)reddit\.com$/i.test(location.hostname);
   const realSend = browser.runtime.sendMessage.bind(browser.runtime);
   function flagDown(url, status, gone, dead) {
     for (const a of document.querySelectorAll("a[href]")) {
@@ -46,9 +78,9 @@
     }
   }
   /* END SITE-DOWN STOP */
-  document.addEventListener("mouseover", ev => {
+  if (!onReddit) document.addEventListener("mouseover", ev => {
     const a = ev.target instanceof Element ? ev.target.closest("a[href]") : null;
-    if (!a || !/^https?:$/.test(a.protocol) || a.hostname === location.hostname || a.dataset.hibSiteDown || /(^|\.)dlsite\.com$/.test(a.hostname)) return;   // DLsite links: no probe, untouched
+    if (!a || !/^https?:$/.test(a.protocol) || a.hostname === location.hostname || a.dataset.hibSiteDown || (a.hostname === "getchu.com" || a.hostname.endsWith(".getchu.com")) || /(^|\.)dlsite\.com$/.test(a.hostname)) return;   // DLsite links: no probe, untouched
     const last = hostProbe.get(a.hostname);
     if (last && Date.now() - last < 60000) return;
     hostProbe.set(a.hostname, Date.now());
@@ -198,15 +230,19 @@
         .replace(/^www\./, "");
 
     if (
-      host !==
-      "dlsite.com"
+      !hib277HostMatches(host, "dlsite.com")
     ) {
       return null;
     }
 
+    // HIB372_DLSITE_ANY_PREFIX: DLsite product IDs are a two-letter prefix
+    // (RJ, VJ, BJ, RE, RG, ...) plus digits, not just RJ. Restricting to RJ
+    // left other categories (e.g. /pro/ VJ products) claimed by knownKind()
+    // as "dlsite" but unhandled here, so they got no gallery AND no generic
+    // fallback - a dead link.
     const match =
       url.pathname.match(
-        /\/product_id\/(RJ\d+)\.html/i
+        /\/product_id\/([A-Za-z]{2}\d+)\.html/i
       );
 
     if (!match) {
@@ -215,6 +251,20 @@
 
     const productId =
       match[1].toUpperCase();
+
+    // HIB348_DLSITE_CATEGORY: DLsite files each product under its own
+    // category segment (maniax, aix, books, app, ...). A product that
+    // isn't actually under /maniax/ bounces to the DLsite homepage when
+    // rewritten there, so the real segment from the source link wins.
+    const categoryMatch =
+      url.pathname.match(
+        /^\/([a-z0-9_-]+)\/work\//i
+      );
+
+    const category =
+      categoryMatch
+        ? categoryMatch[1].toLowerCase()
+        : "maniax";
 
     return {
       kind:
@@ -227,7 +277,9 @@
         productId,
 
       url:
-        "https://www.dlsite.com/maniax/work/=/product_id/" +
+        "https://www.dlsite.com/" +
+        category +
+        "/work/=/product_id/" +
         productId +
         ".html"
     };
@@ -253,8 +305,7 @@
         .replace(/^www\./, "");
 
     if (
-      host !==
-      "xxpics.org"
+      !hib277HostMatches(host, "xxpics.org")
     ) {
       return null;
     }
@@ -461,318 +512,74 @@
     if (/^GALLERY_/.test(ev) && ev !== "GALLERY_OPEN") { try { console.info("[HIB gallery]", ev, JSON.stringify(detail || {}).slice(0, 300)); } catch (e) {} }   /* gallery steps are also in the console, for pasting */
     try { browser.runtime.sendMessage({ type: "hib-rc360-log", event: "RC386_IMG_" + ev, detail: Object.assign({ t: Math.round(performance.now()) }, detail || {}) }).catch(() => {}); } catch (e) {}
   }
-  function hibV285OpenGallery(anchor) {
-    hibImgTrace("GALLERY_OPEN", { key: String(anchor && (anchor.dataset.hibOriginalHref || anchor.dataset.tihOriginalHref || anchor.href) || ""), images: (() => { try { return JSON.parse(anchor.dataset.hibGallery || "[]").length; } catch (e) { return 0; } })() });
-    let urls;
 
-    try {
-      urls = JSON.parse(anchor.dataset.hibGallery || "[]");
-    } catch (error) {
-      console.warn("[HIB v2.1.5] Invalid DLsite gallery", error);
-      return;
-    }
-
-    if (!Array.isArray(urls)) return;
-
-    urls = Array.from(new Set(urls.filter(url =>
-      typeof url === "string" &&
-      (anchor.hibAnyHost ? /^https?:\/\//i.test(url) : /^https:\/\/img\.dlsite\.jp\//i.test(url))
-    ))).slice(0, 300);
-
-    /* 3.0.7.14: DLsite lists one sample picture under several addresses (path / extension variants); the same file name stem counts once */
-    if (!anchor.hibAnyHost) {
-      const seenStem = new Set();
-      urls = urls.filter(url => {
-        let stem = "";
-        try { stem = new URL(url).pathname.split("/").pop().replace(/\.[a-z0-9]+$/i, "").toUpperCase(); } catch (e) {}
-        if (!stem) return true;
-        if (seenStem.has(stem)) return false;
-        seenStem.add(stem);
-        return true;
-      });
-    }
-
-    if (!urls.length) return;
-
-    const old = document.getElementById("hib-v285-native-gallery");
-    if (old && old.hibAnchor === anchor) return;          /* IMAGE SECTION: already open for this very link (hover / click / Imagus-failure gate all ask) - keep it as it is */
-
-    if (old && typeof old.hibCloseGallery === "function") {
-      old.hibCloseGallery();
-    } else if (old) {
-      old.remove();
-    }
-
-    const overlay = document.createElement("div");
-    overlay.id = "hib-v285-native-gallery";
-    overlay.hibAnchor = anchor;
-
-    Object.assign(overlay.style, {
-      position: "fixed",
-      inset: "0",
-      zIndex: "2147483647",
-      display: "flex",
-      alignItems: "center",
-      justifyContent: "center",
-      pointerEvents: "none",
-      background: "transparent"
+  // Gallery discovery and Imagus ownership remain; old renderer retired.
+  function hibV285OpenGallery(anchor,irFallback=false){
+   let urls;
+   try{urls=JSON.parse(anchor.dataset.hibGallery||'[]')}
+   catch(e){console.warn('[HIB gallery] Invalid list',e);return}
+   if(!Array.isArray(urls))return;
+   urls=Array.from(new Set(urls.filter(u=>
+    typeof u==='string'&&
+    (anchor.hibAnyHost?/^https?:\/\//i.test(u):
+     /^https:\/\/img\.dlsite\.jp\//i.test(u))
+   ))).slice(0,300);
+   if(!anchor.hibAnyHost){
+    const seen=new Set();
+    urls=urls.filter(u=>{
+     let stem='';
+     try{stem=new URL(u).pathname.split('/').pop()
+      .replace(/\.[a-z0-9]+$/i,'').toUpperCase()}catch(_){}
+     if(!stem)return true;
+     if(seen.has(stem))return false;
+     seen.add(stem);return true;
     });
+   }
+   if(!urls.length)return;
+   // HIB375_SINGLE_IMAGE_WITH_VIDEO: a single-image gallery used to always
+   // be skipped (left for Imagus to show directly) - but a product with
+   // only one screenshot and a confirmed video (common for DLsite /pro/
+   // voice works) has nothing else that would ever open that video, so the
+   // skip must not apply when a video was actually found.
+   if(urls.length===1&&!irFallback&&!anchor.dataset.hibDlsiteVideo){
+    hibImgTrace('GALLERY_SINGLE_IMAGE_SKIPPED',{url:urls[0]});
+    return;
+   }
+   const existing=document.getElementById('hib-v285-native-gallery');
+   if(existing?.hibAnchor===anchor)return;
+   existing?.hibCloseGallery?.();
+   const renderer=window.__HIB_SHARED_IMAGE_VIEWER__;
+   if(!renderer){
+    console.warn('[HIB gallery] Shared renderer unavailable');return;
+   }
 
-    const frame = document.createElement("div");
-
-    Object.assign(frame.style, {
-      position: "relative",
-      width: "max-content",
-      maxWidth: "calc(100vw - 132px)",
-      maxHeight: "calc(100vh - 130px)",
-      pointerEvents: "auto"
-    });
-
-    const image = document.createElement("img");
-    const [hibV210Width,hibV210Height] = hibV210ImageLimits();
-
-    // Explicit presets set the viewer dimensions. Automatic fills the
-    // available viewport while object-fit keeps the actual image undistorted.
-    const hibGalleryAuto = (hibV210GallerySize?.preset || "auto") === "auto";
-    // Navigation controls now overlay the image, so Automatic only needs
-    // a narrow viewport margin rather than reserving 57px on each side.
-    if (hibGalleryAuto) frame.style.maxWidth = "calc(100vw - 24px)";
-    Object.assign(image.style, {
-      display: "block",
-      width: hibGalleryAuto ? "calc(100vw - 24px)" : `min(${hibV210Width}px, calc(100vw - 132px))`,
-      height: hibGalleryAuto ? "calc(100vh - 130px)" : `min(${hibV210Height}px, calc(100vh - 130px))`,
-      maxWidth: hibGalleryAuto ? "calc(100vw - 24px)" : `min(${hibV210Width}px, calc(100vw - 132px))`,
-      maxHeight: hibGalleryAuto ? "calc(100vh - 130px)" : `min(${hibV210Height}px, calc(100vh - 130px))`,
-      objectFit: "contain",
-      border: "3px solid #333",
-      borderRadius: "6px",
-      background: "#171717",
-      boxShadow: "0 8px 35px rgba(0,0,0,.8)"
-    });
-
-    image.alt = "DLsite gallery image";
-    /* 3.0.7.16: a site stylesheet (lazy-load fades, img rules) must not be able to hide the gallery picture */
-    for (const [k, v] of [["opacity", "1"], ["visibility", "visible"], ["display", "block"], ["filter", "none"], ["transform", "none"]]) image.style.setProperty(k, v, "important");
-
-    const counter = document.createElement("div");
-
-    Object.assign(counter.style, {
-      position: "absolute",
-      top: "-43px",
-      left: "50%",
-      transform: "translateX(-50%)",
-      padding: "6px 12px",
-      borderRadius: "7px",
-      background: "#252525",
-      color: "#fff",
-      font: "15px Arial, sans-serif",
-      whiteSpace: "nowrap"
-    });
-
-    const makeButton = (label, styles, callback) => {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.textContent = label;
-
-      Object.assign(button.style, {
-        position: "absolute",
-        padding: "8px 12px",
-        border: "1px solid #555",
-        borderRadius: "7px",
-        background: "#303030",
-        color: "#fff",
-        font: "22px Arial, sans-serif",
-        cursor: "pointer",
-        pointerEvents: "auto",
-        zIndex: "3",
-        ...styles
-      });
-
-      if (label === "❮" || label === "❯") {
-        button.style.background = "rgba(20, 20, 20, 0.42)";
-        button.style.borderColor = "rgba(255,255,255,0.25)";
-        button.style.transition = "background 140ms ease";
-        button.setAttribute("aria-label", label === "❮" ? "Previous image" : "Next image");
-        button.addEventListener("mouseenter", () => {
-          button.style.background = "rgba(20, 20, 20, 0.78)";
-        });
-        button.addEventListener("mouseleave", () => {
-          button.style.background = "rgba(20, 20, 20, 0.42)";
-        });
-      }
-
-      button.addEventListener("click", event => {
-        event.preventDefault();
-        event.stopPropagation();
-        callback();
-      });
-
-      frame.appendChild(button);
-      return button;
-    };
-
-    let index = Math.max(0, Math.min(urls.length - 1, anchor.hibStart | 0));
-    let closed = false;
-
-    const render = () => {
-      counter.textContent = `${index + 1} / ${urls.length}`;
-      image.src = urls[index];
-    };
-
-    const move = delta => {
-      if (closed) return;
-      index = (index + delta + urls.length) % urls.length;
-      render();
-    };
-
-    const onKey = event => {
-      if (closed) return;
-
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        close();
-      } else if (event.key === "ArrowLeft") {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        move(-1);
-      } else if (event.key === "ArrowRight") {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        move(1);
-      }
-    };
-
-    const close = () => {
-      if (closed) return;
-
-      closed = true;
-      document.removeEventListener("keydown", onKey, true);
-      window.removeEventListener("wheel", onWheel, true);
-      overlay.remove();
-      hibV288RestoreImagusLoader();
-    };
-
-    overlay.hibCloseGallery = close;
-
-    makeButton("❮", {
-      left: "12px",
-      top: "50%",
-      transform: "translateY(-50%)"
-    }, () => move(-1));
-
-    makeButton("❯", {
-      right: "12px",
-      top: "50%",
-      transform: "translateY(-50%)"
-    }, () => move(1));
-
-    makeButton("×", {
-      right: "-8px",
-      top: "-45px"
-    }, close);
-
-    frame.appendChild(image);
-    frame.appendChild(counter);
-    overlay.appendChild(frame);
-    document.body.appendChild(overlay);
-
-    document.addEventListener("keydown", onKey, true);
-
-    let hibAltTried = new Set();
-    /* IMAGE SECTION (3.0.7.13): the gallery window keeps its size (picture inside it is contained, never stretched). The MOUSE WHEEL over the gallery
-     * resizes the whole gallery around its centre, like Imagus Reborn (wheel up = larger, wheel down = smaller); the size stays while you step through the
-     * pictures and is back to normal the next time the gallery opens. The page behind does not scroll while the pointer is over the gallery. */
-    let zoom = 1, baseW = 0, baseH = 0;
-    const applyZoom = () => {
-      if (!baseW) {
-        const cs = getComputedStyle(image);
-        baseW = parseFloat(cs.width) || image.clientWidth; baseH = parseFloat(cs.height) || image.clientHeight;
-      }
-      const w = Math.round(baseW * zoom) + "px", h = Math.round(baseH * zoom) + "px";
-      frame.style.maxWidth = "none"; frame.style.maxHeight = "none";
-      image.style.width = w; image.style.maxWidth = w; image.style.height = h; image.style.maxHeight = h;
-    };
-    const onWheel = event => {
-      if (closed || !(event.target instanceof Node) || !frame.contains(event.target)) return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      if (!baseW) applyZoom();
-      const step = Math.min(3, Math.abs(event.deltaY) / (event.deltaMode === 0 ? 100 : 3)) || 1;
-      zoom = Math.max(0.15, Math.min(6, zoom * Math.pow(1.15, event.deltaY < 0 ? step : -step)));
-      applyZoom();
-    };
-    window.addEventListener("wheel", onWheel, { capture: true, passive: false });
-    overlay.hibOnWheel = onWheel;
-    /* 3.0.7.18: a caller may list a quick (thumbnail) address first and offer the full file as an UPGRADE: anchor.hibUpgrade[address] = [full file, ...].
-     * The picture is shown at once from the quick address; the upgrade is tried in the background and replaces it only when it loads and is larger.
-     * (Some sites no longer serve their full files; then the quick picture simply stays.) */
-    const hibUpTried = new Set();
-    const tryUpgrade = (shownUrl, atIndex) => {
-      const list = anchor.hibUpgrade && anchor.hibUpgrade[shownUrl];
-      if (!Array.isArray(list) || !list.length || hibUpTried.has(shownUrl)) return;
-      hibUpTried.add(shownUrl);
-      const baseW = image.naturalWidth;
-      (async () => {
-        for (const cand of list) {
-          if (closed || index !== atIndex || image.src !== shownUrl) return;
-          const probe = new Image();
-          const ok = await new Promise(res => {
-            const t = setTimeout(() => res(false), 12000);
-            probe.onload = () => { clearTimeout(t); res(true); };
-            probe.onerror = () => { clearTimeout(t); res(false); };
-            probe.src = cand;
-          });
-          hibImgTrace(ok ? "GALLERY_UPGRADE_OK" : "GALLERY_UPGRADE_FAILED", { url: String(cand).slice(0, 300), w: probe.naturalWidth });
-          const removed = /(?:^|\.)imgur\.com$/i.test((() => { try { return new URL(cand).hostname; } catch (e) { return ""; } })()) && probe.naturalWidth === 161 && probe.naturalHeight === 81;   /* imgur's "deleted" picture is no upgrade */
-          if (ok && !removed && !closed && index === atIndex && image.src === shownUrl && probe.naturalWidth >= baseW) { image.src = cand; return; }
-        }
-      })();
-    };
-    image.addEventListener("load", () => {
-      /* 3.0.7.23: a deleted imgur picture does not fail - imgur answers with its own 161 x 81 "If you are looking for an image, it was probably deleted." picture.
-       * That is a failure, not a result: the alternatives are tried (or the counter says it could not load). */
+    // HIB343_DLSITE_VIDEO: pass optional verified MP4 to shared gallery.
+    let video;
+    if (!anchor.hibAnyHost && anchor.dataset.hibDlsiteVideo) {
       try {
-        if (/(?:^|\.)imgur\.com$/i.test(new URL(image.src).hostname) && image.naturalWidth === 161 && image.naturalHeight === 81) {
-          hibImgTrace("GALLERY_IMGUR_REMOVED", { url: String(image.src).slice(0, 200), index });
-          onImgFail();
-          return;
+        const u = new URL(anchor.dataset.hibDlsiteVideo);
+        if (u.protocol === "https:" &&
+            (
+              /(?:^|\.)dlsite\.(?:com|jp)$/i.test(u.hostname) ||
+              u.hostname.toLowerCase() === "file.chobit.cc"
+            ) &&
+            /\.mp4$/i.test(u.pathname)) {
+          // HIB344_CHOBIT: same viewer, optional poster.
+          video = {
+            url:u.href,
+            poster:anchor.dataset.hibDlsiteVideoPoster || undefined
+          };
         }
-      } catch (e) {}
-      counter.textContent = `${index + 1} / ${urls.length}`;
-      hibImgTrace("GALLERY_IMAGE_LOADED", { url: String(image.src).slice(0, 300), index, w: image.naturalWidth, h: image.naturalHeight });
-      tryUpgrade(image.src, index);
-    });
-    const onImgFail = () => {
-      console.warn(
-        "[HIB v2.1.5] Image load failed:",
-        urls[index]
-      );
-      hibImgTrace("GALLERY_IMAGE_FAILED", { url: String(urls[index]).slice(0, 300), index });
-      /* IMAGE SECTION (3.0.7.12): a caller may offer other addresses for the same picture; try each once before giving up */
-      if (typeof anchor.hibAlts === "function") {
-        const tried = urls[index];
-        for (const alt of anchor.hibAlts(tried) || []) {
-          const k = tried + "|" + alt;
-          if (hibAltTried.has(k) || alt === image.src) continue;
-          hibAltTried.add(k);
-          hibImgTrace("GALLERY_IMAGE_RETRY", { url: String(alt).slice(0, 300), index });
-          image.src = alt;
-          return;
-        }
-      }
-      let failHost = "";
-      try { failHost = new URL(image.src).hostname; } catch (e) {}
-      counter.textContent = `${index + 1} / ${urls.length} - could not load${failHost ? " (" + failHost + ")" : ""}`;
-    };
-    image.addEventListener("error", onImgFail);
+      } catch (_) {}
+    }
 
-    render();
-
-    console.log("[HIB v2.1.5] Native gallery opened", {
-      images: urls.length,
-      productId: anchor.dataset.hibV2ProductId
-    });
+   const result=renderer.open({
+    mode:'gallery',urls,video,
+    index:Math.max(0,Math.min(urls.length-1,anchor.hibStart|0)),
+    anchor,upgrades:anchor.hibUpgrade||{},alts:anchor.hibAlts,
+    onClose:()=>{try{hibV288RestoreImagusLoader()}catch(_){}}
+   });
+   if(result)hibImgTrace('GALLERY_OPEN',{images:urls.length,shared:true});
   }
 
   /* ===== IMAGE SECTION - GALLERY FOR IMAGE SITES, DYNAMIC SEARCH (new in 3.0.7.18) =====
@@ -841,6 +648,9 @@
     const REDDIT = /(^|\.)reddit\.com$/i.test(location.hostname);
     const redditId = p => { const m = /\/(?:comments|gallery)\/([a-z0-9]+)/i.exec(p || ""); return m ? m[1] : ""; };
     const redditCache = new Map();
+    const redditNegativeCache = new Map();
+    const REDDIT_NEGATIVE_TTL = 60000;
+
     const redditVideo = new Set();                                    /* post ids known to be VIDEO posts: left entirely to Imagus / the video player */
     const VIDEO_HOST = /(^|\.)(v\.redd\.it|youtube\.com|youtu\.be|redgifs\.com|gfycat\.com|streamable\.com|clips\.twitch\.tv|vimeo\.com|tiktok\.com|dailymotion\.com|v\.reddit\.com)$/i;
     function redditIsVideo(d) {
@@ -856,13 +666,39 @@
     /* the page markup says "video" (old reddit: domain / expando button; new reddit: post-type / a player inside the post) */
     function redditDomVideo(th) {
       if (!th) return false;
-      const dom = String(th.getAttribute("data-domain") || "").toLowerCase();
+      const dom = String(th.getAttribute("data-domain") || th.getAttribute("domain") || "").toLowerCase();
       if (dom && VIDEO_HOST.test(dom)) return true;
       if (dom === "i.redd.it" || dom === "preview.redd.it" || dom === "reddit.com" || /^self\./.test(dom)) return false;   /* Reddit's own picture host (animated gifs show a <video> in the listing), galleries, text posts: pictures, never "video" */
       if (/^video/i.test(String(th.getAttribute("post-type") || ""))) return true;
       if (/\.(?:mp4|webm|mov|gifv|m3u8)(?:[?#]|$)/i.test(String(th.getAttribute("data-url") || th.getAttribute("content-href") || ""))) return true;
       try { if (th.querySelector('video, shreddit-player, shreddit-player-2, .expando-button.video, .expando-button.video-muted, [data-click-id="media"] video')) return true; } catch (e) {}
       return false;
+    }
+    /* Reddit's own multi-image gallery feature always attributes the post to
+     * domain "reddit.com" (a /gallery/<id> link). A post attributed to any
+     * other domain - its own i.redd.it/preview.redd.it picture host, or an
+     * external site - used to be left entirely to Imagus, on the reasoning
+     * that there was nothing to look up for a single picture; HIB now owns
+     * these too (see HIB394_REDDIT_OWN_SINGLE_IMAGES below), so that opt-out
+     * check (formerly redditDomSingleImage()) was removed. */
+    /* HIB-V289-KNOWN-READER-ALLOWLIST: V289's hover failure-gate (below) must
+     * be an opt-IN allowlist, not an opt-out-of-known-video-hosts approach.
+     * This subreddit-listing page is full of links to arbitrary video-hosting
+     * sites that are not in VIDEO_HOST (any tube site not explicitly listed
+     * there), which the old opt-out check wrongly let through as "single
+     * image" - Imagus naturally cannot preview a video
+     * page as a picture, so EVERY such post looked like an Imagus failure and
+     * triggered a background-tab scrape. Only a short, explicit list of
+     * confirmed image/manga-reader hosts may use V289 at all; everything
+     * else (including any video host never added to VIDEO_HOST) is left
+     * alone entirely, same as before this feature existed. Add a host here
+     * only after confirming by hand that Imagus cannot preview it and that
+     * HIB's generic page-scrape (dynamicPage) can actually read it. */
+    const V289_KNOWN_READERS = /(^|\.)mangadex\.org$/i;
+    function redditDomKnownImageReader(th) {
+      if (!th) return false;
+      const dom = String(th.getAttribute("data-domain") || th.getAttribute("domain") || "").toLowerCase();
+      return !!dom && V289_KNOWN_READERS.test(dom);
     }
     function redditItems(d, depth) {
       const out = [], seen = new Set();
@@ -894,26 +730,211 @@
       if (!out.length && !depth && Array.isArray(d.crosspost_parent_list) && d.crosspost_parent_list[0]) return redditItems(d.crosspost_parent_list[0], 1);
       return out;
     }
-    async function redditPost(href) {
-      let u; try { u = new URL(href, location.href); } catch (e) { return null; }
-      const id = redditId(u.pathname); if (!id) return null;
-      if (redditCache.has(id)) return redditCache.get(id);
-      let res = null;
-      const kid = x => x && x.data && x.data.children && x.data.children[0] && x.data.children[0].data;
-      for (const path of ["/by_id/t3_" + id + ".json?raw_json=1", "/comments/" + id + ".json?raw_json=1"]) {   /* one post first (as Imagus does), the post's page data as the fallback */
-        try {
-          const r = await fetch(location.origin + path, { credentials: "include" });
-          if (!r.ok) { hibImgTrace("GALLERY_REDDIT", { id, path: path.split("?")[0], status: r.status, pictures: 0 }); continue; }
-          const j = await r.json();
-          const d = kid(j) || (Array.isArray(j) ? kid(j[0]) : null);
-          const items = d ? redditItems(d, 0) : [];
-          hibImgTrace("GALLERY_REDDIT", { id, path: path.split("?")[0], status: r.status, gallery: !!(d && d.is_gallery), pictures: items.length, first: items[0] ? items[0].url : "" });
-          if (d && redditIsVideo(d)) { redditVideo.add(id); hibImgTrace("GALLERY_REDDIT_VIDEO", { id }); res = null; break; }
-          if (items.length) { res = { items }; break; }
-        } catch (e) { hibImgTrace("GALLERY_REDDIT", { id, path: path.split("?")[0], error: String(e).slice(0, 100) }); }
+    /* HIB394_REDDIT_HTML_FALLBACK: redditItems()/the .json endpoint above still carries gallery
+     * metadata (is_gallery/gallery_data), which is why galleries kept working, but Reddit stopped
+     * returning usable preview/media_metadata for a plain single-image or gif post - the .json
+     * call now succeeds with nothing we can use. The community-maintained Imagus Reborn sieve for
+     * Reddit posts moved off the .json endpoint entirely for exactly this reason and now scrapes
+     * the regular HTML comments page instead (confirmed from a recent Imagus sieve export: its
+     * current script carries the old .json-based version only as a commented-out "for reference"
+     * fallback). This is a hand-written native reproduction of that same HTML scrape, owned by
+     * HIB directly (no dependency on Imagus Reborn being installed or running). */
+    function redditItemsFromHtml(html, id) {
+      const m = /<shreddit-post\s[\s\S]+?<rpl-dropdown class="share-dropdown-menu/.exec(html);
+      const block = m ? m[0] : html;
+      const album = [...block.matchAll(/object-contain relative z-1" loading="lazy" src="([^"]+)/g)]
+        .map(x => x[1].replace(/&amp;/g, "&"));
+      if (album.length) return { items: album.map(u => ({ url: u, up: [], key: u.toLowerCase() })) };
+
+      const link = block.match(/content-href="([^"]+)/)?.[1]?.replace(/&amp;/g, "&") || "";
+      let media = block.match(/<img src="([^"]+)" alt="r\//)?.[1]
+          ?.replace(/(?:cf\.)?preview(\.redd\.it\/)(?:[\w%]+-)*([^?]+).*/, "i$1$2")
+        || block.match(/data-post-media-primary[^>]+srcset="(?:\S+\s\d+w, )*(\S+)/)?.[1]
+        || block.match(/<shreddit-player src="([^"?]+)/)?.[1]?.replace(/&amp;/g, "&");
+      if (media) media = media.replace(/\/\/(?:cf\.)?preview/, "//i");
+
+      if (!link.includes("v.redd.it/") && media) {
+        if (/\.m(?:pd|3u8)/i.test(media)) return { video: true };   /* a stream manifest: left to the video player */
+        return { items: [{ url: media, up: [], key: media.toLowerCase() }] };
       }
-      if (res) redditCache.set(id, res);
-      return res;
+      if (link && (!link.includes(id) || /\.m(?:pd|3u8)/i.test(link))) {
+        if (/\.m(?:pd|3u8)/i.test(link)) return { video: true };
+        if (/\.gif(?:[?#]|$)/i.test(link)) return { items: [{ url: link, up: [], key: link.toLowerCase() }] };
+        return { video: true };                                      /* an external video host link */
+      }
+      return { items: [] };
+    }
+    /* HIB 3.1.6: Reddit gallery resolution is right-click only.
+       Share concurrent lookups; honor server cooldowns; never auto-retry. */
+    const redditPending = new Map();
+    let redditPauseUntil = 0;
+
+    function redditCooldown(response) {
+      const value = response.headers.get("Retry-After");
+      let delay = 300000;
+
+      if (value) {
+        const seconds = Number(value);
+        if (Number.isFinite(seconds) && seconds >= 0) {
+          delay = seconds * 1000;
+        } else {
+          const date = Date.parse(value);
+          if (Number.isFinite(date))
+            delay = Math.max(0, date - Date.now());
+        }
+      }
+
+      /* Maximum one-hour cooldown, minimum one minute. */
+      delay = Math.max(60000, Math.min(3600000, delay));
+      redditPauseUntil = Math.max(
+        redditPauseUntil,
+        Date.now() + delay
+      );
+    }
+
+    async function redditPost(href) {
+      let u;
+      try {
+        u = new URL(href, location.href);
+      } catch (_) {
+        return null;
+      }
+
+      const id = redditId(u.pathname);
+      if (!id) return null;
+
+      if (redditCache.has(id)) return redditCache.get(id);
+
+      const now = Date.now();
+
+      if (redditPauseUntil > now) return null;
+
+      const negativeUntil = redditNegativeCache.get(id) || 0;
+      if (negativeUntil > now) return null;
+      if (negativeUntil) redditNegativeCache.delete(id);
+
+      /* A simultaneous right-click shares the existing request. */
+      if (redditPending.has(id))
+        return redditPending.get(id);
+
+      const task = (async () => {
+        let res = null;
+        let negativeTTL = REDDIT_NEGATIVE_TTL;
+
+        try {
+          /* Only the known working endpoint is requested. */
+          const path = "/comments/" + id + ".json?raw_json=1";
+
+          const response = await fetch(location.origin + path, {
+            credentials: "include"
+          });
+
+          if (response.status === 429) {
+            redditCooldown(response);
+            negativeTTL = Math.max(
+              negativeTTL,
+              redditPauseUntil - Date.now()
+            );
+            hibImgTrace("GALLERY_RATE_LIMIT", {
+              status: 429,
+              cooldownMs: negativeTTL
+            });
+          } else if (response.status === 403) {
+            /* Access denied: do not retry this post immediately. */
+            negativeTTL = 300000;
+            hibImgTrace("GALLERY_ACCESS_DENIED", {
+              status: 403
+            });
+          } else if (response.status >= 500) {
+            negativeTTL = 120000;
+            hibImgTrace("GALLERY_SERVER_ERROR", {
+              status: response.status
+            });
+          } else if (!response.ok) {
+            hibImgTrace("GALLERY_REQUEST_FAILED", {
+              status: response.status
+            });
+          } else {
+            const j = await response.json();
+
+            const kid = x =>
+              x && x.data && x.data.children &&
+              x.data.children[0] &&
+              x.data.children[0].data;
+
+            const d = kid(j) ||
+              (Array.isArray(j) ? kid(j[0]) : null);
+
+            const items = d ? redditItems(d, 0) : [];
+
+            if (d && redditIsVideo(d)) {
+              redditVideo.add(id);
+            } else if (items.length) {
+              res = { items };
+            }
+
+            if (false) /* HIB318_QUIET */ hibImgTrace("GALLERY_REDDIT", {
+              id,
+              status: response.status,
+              gallery: !!(d && d.is_gallery),
+              pictures: items.length
+            });
+          }
+        } catch (e) {
+          hibImgTrace("GALLERY_REQUEST_ERROR", {
+            error: String(e).slice(0, 100)
+          });
+        }
+
+        if (!res && !redditVideo.has(id)) {
+          try {
+            const htmlResp = await fetch(location.origin + "/comments/" + id + "/", {
+              credentials: "include"
+            });
+            if (htmlResp.ok) {
+              const html = await htmlResp.text();
+              const r2 = redditItemsFromHtml(html, id);
+              if (r2.video) {
+                redditVideo.add(id);
+              } else if (r2.items && r2.items.length) {
+                res = { items: r2.items };
+              }
+              hibImgTrace("GALLERY_REDDIT_HTML_FALLBACK", {
+                id,
+                status: htmlResp.status,
+                video: !!r2.video,
+                pictures: r2.items ? r2.items.length : 0
+              });
+            }
+          } catch (e) {
+            hibImgTrace("GALLERY_REQUEST_ERROR", {
+              error: String(e).slice(0, 100),
+              via: "html"
+            });
+          }
+        }
+
+        if (res) {
+          redditCache.set(id, res);
+          redditNegativeCache.delete(id);
+        } else {
+          redditNegativeCache.set(
+            id,
+            Date.now() + Math.max(0, negativeTTL)
+          );
+        }
+
+        return res;
+      })();
+
+      redditPending.set(id, task);
+
+      try {
+        return await task;
+      } finally {
+        if (redditPending.get(id) === task)
+          redditPending.delete(id);
+      }
     }
     /* ---- dynamic search of a linked page in a background tab (hib_img_background.js) ---- */
     const dynCache = new Map();
@@ -929,7 +950,25 @@
       return urls;
     }
     function openList(urls, start, key) {
-      hibImgTrace("GALLERY_OPEN_LIST", { key: String(key).slice(0, 200), pictures: urls.length, first: String(urls[start] || "").slice(0, 200) });
+      if (false) /* HIB318_QUIET */ hibImgTrace("GALLERY_OPEN_LIST", { key: String(key).slice(0, 200), pictures: urls.length, first: String(urls[start] || "").slice(0, 200) });
+      if (urls.length === 1) {
+        // The gallery handler already intercepted this right-click.
+        // Use the existing in-page fallback, never create a browser tab.
+        if (window.__hibUnifiedPlayerIsOpen?.()) {
+          hibImgTrace("GALLERY_SINGLE_VIDEO_OWNS_CLICK", { url: urls[0] });
+          return;
+        }
+        hibV285OpenGallery({
+          hibAnyHost: true,
+          hibStart: 0,
+          hibAlts: alts,
+          hibUpgrade: Object.assign({}, upgrades),
+          href: key,
+          dataset: { hibGallery: JSON.stringify(urls) }
+        }, true);
+        hibImgTrace("GALLERY_SINGLE_IN_PAGE_FALLBACK", { url: urls[0] });
+        return;
+      }
       hibV285OpenGallery({ hibAnyHost: true, hibStart: start, hibAlts: alts, hibUpgrade: Object.assign({}, upgrades), href: key, dataset: { hibGallery: JSON.stringify(urls) } });
       if (document.getElementById("hib-v285-native-gallery")) hibImgSuppressImagus(4000);   /* Imagus's popup stays hidden while the HIB gallery is open */
     }
@@ -953,11 +992,43 @@
       if (REDDIT && chain.some(n => { try { return n.matches(REDDIT_PIC); } catch (e) { return false; } })) {
         const th = chain.find(n => { try { return n.matches(REDDIT_POST); } catch (e) { return false; } }) || el.closest(REDDIT_POST);
         const id = th ? String(th.getAttribute("data-fullname") || th.getAttribute("id") || "").replace(/^t3_/, "").replace(/[^a-z0-9].*$/i, "") : "";
+        /* HIB394_REDDIT_OWN_SINGLE_IMAGES: redditDomSingleImage() used to end the match here and
+         * defer every non-"reddit.com"-domain post (a plain i.redd.it/preview.redd.it picture or
+         * gif - the common case) entirely to Imagus Reborn, on the reasoning that there was nothing
+         * to look up for a single picture. That assumed Imagus was installed/enabled and would
+         * reliably resolve it - explicit user direction (2026-12-06): when Reddit image/video
+         * handling is enabled in HIB, HIB owns it, not Imagus. redditPost() (with its HTML-page
+         * fallback, HIB394_REDDIT_HTML_FALLBACK above) now resolves single images/gifs natively,
+         * so there is nothing left to defer - only an actual Reddit video post still needs to be
+         * left alone, for hib_reddit_video.js to handle. */
         if (id && !redditVideo.has(id) && !redditDomVideo(th)) return { kind: "reddit", node: th, id, href: location.origin + "/comments/" + id };   /* video posts: left to Imagus / the video player */
         if (id) return null;
       }
       try { if (findTarget(el)) return null; } catch (e) {}                         /* wrapper links belong to the older handlers */
       const img = el.closest("img"), a = el.closest("a[href]");
+      /* WatchHentai: the current episode is still a video card.
+       * Never turn its thumbnail into a page-wide image gallery. */
+      if (/^(?:www\.)?watchhentai\.net$/i.test(location.hostname)
+          && a?.matches("a.tv-ep-card-link")
+          && a.href === location.href) return null;
+      if (a && window.__hibGetchuMatch?.(a.href)) return null; // Getchu has dedicated full-sample gallery
+
+      /* HIB 3.1.261: Resolved URL text links are real gallery targets.
+       * Generic resolution swaps the anchor href to a verified image and
+       * records ready state. The earlier ImageTwist-only exception missed
+       * other image hosts even when their dashed indicator was visible.
+       * Preserve the DLsite/xxpics specialized route above and normal
+       * navigation for unrecognized text links.
+       */
+      if (a && !a.querySelector("img")) {
+        const original = a.dataset.tihOriginalHref || a.href;
+        const ready = a.dataset.hibV2GenericReady === "1" ||
+          a.dataset.hibV258DirectReady === "1" ||
+          a.dataset.hibV257ImagetwistReady === "1" ||
+          a.dataset.hibV2XxPicsReady === "1";
+        if (ready || hib257IsImageTwist(original) || isPic(a.href))
+          return { kind: "page", node: a, href: a.href };
+      }
       const hasImg = !!(img || (a && a.querySelector("img")));
       if (!hasImg) return null;
       const pic = img || a.querySelector("img");
@@ -978,23 +1049,431 @@
       if (open && open.contains(ev.target)) return null;                       /* inside the gallery: normal behaviour */
       return targetOf(ev.target, typeof ev.composedPath === "function" ? ev.composedPath() : null);
     };
-    if (REDDIT) {                                                     /* learn whether a post is a video before the right-click */
-      let hoverId = "";
-      window.addEventListener("mouseover", ev => {
-        try {
-          const th = ev.target instanceof Element && ev.target.closest('.thing[data-fullname^="t3_"], [data-fullname^="t3_"], shreddit-post, [id^="t3_"]');
-          if (!th) return;
-          const id = String(th.getAttribute("data-fullname") || th.getAttribute("id") || "").replace(/^t3_/, "").replace(/[^a-z0-9].*$/i, "");
-          if (!id || id === hoverId || redditCache.has(id) || redditVideo.has(id) || redditDomVideo(th)) return;
-          hoverId = id; setTimeout(() => { if (hoverId === id) redditPost(location.origin + "/comments/" + id); }, 250);
-        } catch (e) {}
-      }, true);
-    }
-    hibImgTrace("GALLERY_READY", { path: location.pathname.slice(0, 120), kemono: kemDomain || false });
+    /* HIB 3.1.5: Reddit gallery metadata discovery is right-click only.
+       No API requests from pointer movement or brief hover. */
+    if (false) /* HIB318_QUIET */ hibImgTrace("GALLERY_READY", { path: location.pathname.slice(0, 120), kemono: kemDomain || false });
     /* window capture = before any Imagus listener lower in the event path (same as the DLsite right-click) */
     for (const type of ["mousedown", "mouseup", "pointerdown", "pointerup", "auxclick"]) {
       window.addEventListener(type, ev => { if (mine(ev)) { ev.stopPropagation(); hibImgSuppressImagus(6000); } }, true);
     }
+    /* HIB 3.1.257: ImageTwist hover-time verified direct-image cache.
+     * The generic/gallery right-click must not re-open a wrapper or
+     * re-verify the same picture once hover has completed.
+     * Scope this to ImageTwist; DLsite and other galleries are untouched.
+     */
+    const hib257ImageTwistJobs = new Map();
+    const hib257ImageTwistRetryAfter = new Map();
+    /* HIB 3.1.263: Successful hover scans belong to the URL, not the
+     * particular anchor node, which the generic handler can replace.
+     * Keep the verified result for the life of this webpage. */
+    const hib263ImageTwistReady = new Map();
+
+    /* HIB 3.1.272: Site-scoped ImageTwist result storage. The storage
+     * belongs to the SOURCE page origin (for example sukebei.nyaa.si),
+     * not to the extension or ImageTwist. Clearing that site's data
+     * removes these verified results along with its DLsite gallery cache.
+     * Site data is untrusted: verify host and the exact ImageTwist ID.
+     */
+    const hib272ImageTwistCachePrefix = "hib272ImageTwistReadyV1:";
+    function hib272ImageTwistCacheKey(href) {
+      return hib272ImageTwistCachePrefix + encodeURIComponent(href);
+    }
+    function hib272ImageTwistMatches(href, fullUrl) {
+      if (!hib257IsImageTwist(href) || !hib257ImageTwistVerified(fullUrl))
+        return false;
+      try {
+        /* HIB394_IMAGETWIST_ID_WITH_FILENAME: the id-only shape
+         * (imagetwist.com/<id>) is one real ImageTwist URL form, but the far
+         * more common one carries a filename after it too -
+         * imagetwist.com/<id>/<name>.jpg. The old pattern required the
+         * whole path to be just the id, so it never matched that second
+         * (common) shape at all - hib257ImageTwistMark() bailed out here on
+         * every call for it, so the spinner was never cleared and nothing
+         * was ever cached, forcing a full re-scan on every hover. Only the
+         * FIRST path segment is the id; anything after it is irrelevant. */
+        const id = new URL(href).pathname.match(/^\/([a-z0-9]+)(?:\/|$)/i);
+        const imageId = new URL(fullUrl).pathname.match(/^\/i\/\d+\/([a-z0-9]+)\.jpg(?:\/|$)/i);
+        return !!id && !!imageId && id[1].toLowerCase() === imageId[1].toLowerCase();
+      } catch (_) { return false; }
+    }
+    const hib292TwistCache = new Map();
+    const hib292TwistKey = href => 'imagetwist:' + href;
+    function hib272ImageTwistSiteRead(href) {
+      const value=hib292TwistCache.get(href);
+      return hib272ImageTwistMatches(href,value) ? value : '';
+    }
+    function hib272ImageTwistSiteWrite(href, fullUrl) {
+      if (!hib272ImageTwistMatches(href, fullUrl)) return false;
+      if (hib292TwistCache.get(href) !== fullUrl) {
+        hib292TwistCache.set(href,fullUrl);
+        void browser.runtime.sendMessage({type:'hib292-media-put',key:hib292TwistKey(href),value:fullUrl}).catch(()=>{});
+      }
+      return true;
+    }
+    let hib292TwistWarmPending=null;
+    function hib272ImageTwistRestoreReady() {
+      for (const anchor of document.querySelectorAll('a[href]')) {
+        const href=anchor.dataset.tihOriginalHref || anchor.href;
+        if (!hib257IsImageTwist(href)) continue;
+        const stored=hib272ImageTwistSiteRead(href);
+        if (stored) hib257ImageTwistMark(href,stored);
+      }
+      if (hib292TwistWarmPending) return;
+      const targets=[...new Set([...document.querySelectorAll('a[href]')]
+        .map(a=>a.dataset.tihOriginalHref || a.href).filter(hib257IsImageTwist))]
+        .filter(href=>!hib292TwistCache.has(href)).slice(0,500);
+      if (!targets.length) return;
+      hib292TwistWarmPending=browser.runtime.sendMessage({
+        type:'hib292-media-batch',keys:targets.map(hib292TwistKey)
+      }).then(hits=>{
+        for (const href of targets) {
+          const stored=hits?.[hib292TwistKey(href)];
+          if (hib272ImageTwistMatches(href,stored)) hib257ImageTwistMark(href,stored);
+        }
+      }).catch(()=>{}).finally(()=>{hib292TwistWarmPending=null;});
+    }
+
+
+
+    /* HIB 3.1.265: Show progress beside EACH hovered ImageTwist URL.
+     * The generic resolver serializes tab work, so even queued links need
+     * immediate feedback. The dash remains success-only, never a promise.
+     *
+     * HIB394_ONE_IMAGE_SPINNER: this used to be a second, bespoke spinner
+     * (its own class, its own injected <style>/@keyframes, a different
+     * size/color) instead of the one shared HIB spinner every other image
+     * resolver (OUO chain, ImgPV, generic, XXPICS) uses - user-visible proof
+     * of "two hover scanners" even though both are legitimately the image
+     * scanner. Render it with the SAME shared ".hib-v208-spinner" class/
+     * style (installStyle(), near the top of this file) so it looks
+     * identical everywhere; keep a distinct dataset key (hibV265Href) only
+     * so this function's own find/remove logic cannot collide with another
+     * resolver's spinner for a different anchor.
+     */
+    function hib265ImageTwistSpinner(anchor, href) {
+      if (!anchor || !anchor.isConnected ||
+          anchor.dataset.hibV257ImagetwistReady === "1") return;
+      const next = anchor.nextElementSibling;
+      if (next && next.classList &&
+          next.classList.contains("hib-v208-spinner") &&
+          next.dataset.hibV265Href === href) return;
+      const spinner = document.createElement("span");
+      spinner.className = "hib-v208-spinner";
+      spinner.dataset.hibV265Href = href;
+      spinner.setAttribute("role", "status");
+      spinner.setAttribute("aria-label", "ImageTwist image scan pending");
+      spinner.title = "Host Imagus Bridge is loading preview images";
+      anchor.insertAdjacentElement("afterend", spinner);
+    }
+
+    function hib265ImageTwistClearSpinner(anchor) {
+      if (!anchor || !anchor.isConnected) return;
+      const next = anchor.nextElementSibling;
+      if (next && next.classList &&
+          next.classList.contains("hib-v208-spinner") &&
+          next.dataset.hibV265Href) {
+        next.remove();
+      }
+    }
+
+    function hib265ImageTwistClearForHref(href) {
+      for (const anchor of document.querySelectorAll('a[href]')) {
+        if (anchor.href === href || anchor.dataset.tihOriginalHref === href) {
+          hib265ImageTwistClearSpinner(anchor);
+        }
+      }
+    }
+
+    function hib257IsImageTwist(url) {
+      try {
+        return /(^|\.)imagetwist\.com$/i.test(
+          new URL(url).hostname
+        );
+      } catch (_) { return false; }
+    }
+
+    function hib257ImageTwistVerified(url) {
+      try {
+        const u = new URL(url);
+        return u.protocol === "https:" &&
+          /(^|\.)imagetwist\.com$/i.test(u.hostname) &&
+          /^\/i\//i.test(u.pathname);
+      } catch (_) { return false; }
+    }
+
+    function hib257ImageTwistMark(href, fullUrl) {
+      if (!hib272ImageTwistMatches(href, fullUrl)) return;
+      hib263ImageTwistReady.set(href, fullUrl);
+      hib272ImageTwistSiteWrite(href, fullUrl);
+      for (const anchor of document.querySelectorAll('a[href]')) {
+        if (anchor.href !== href &&
+            anchor.dataset.tihOriginalHref !== href) continue;
+        anchor.dataset.hibV257ImagetwistReady = "1";
+        anchor.dataset.hibV257ImagetwistFullUrl = fullUrl;
+        anchor.dataset.hibV269ScanState = "ready";
+        anchor.dataset.hibV270CacheStatus = "ready";
+        delete anchor.dataset.hibV269ScanError;
+        hib265ImageTwistClearSpinner(anchor);
+      }
+    }
+
+    /* HIB 3.1.270: Page scripts may re-render/recreate anchors after a
+     * successful scan. Restore the cached ready marker immediately instead
+     * of requiring the user to hover the replacement anchor again. */
+    const hib270ReadyObserver = new MutationObserver(records => {
+      const added = records.some(r => r.addedNodes && r.addedNodes.length);
+      if (!added) return;
+      /* Newly inserted text links can reuse older site-scoped results. */
+      hib272ImageTwistRestoreReady();
+      if (!hib263ImageTwistReady.size) return;
+      for (const [href, direct] of hib263ImageTwistReady) {
+        if (!hib257ImageTwistVerified(direct)) continue;
+        const missing = [...document.querySelectorAll('a[href]')].some(a =>
+          (a.href === href || a.dataset.tihOriginalHref === href) &&
+          (a.dataset.hibV257ImagetwistReady !== "1" ||
+           a.dataset.hibV257ImagetwistFullUrl !== direct));
+        if (missing) hib257ImageTwistMark(href, direct);
+      }
+    });
+    hib270ReadyObserver.observe(document.documentElement, {
+      childList: true, subtree: true
+    });
+    /* Restore visible ready dashes on a fresh page load without hovering. */
+    hib272ImageTwistRestoreReady();
+
+    function hib257ImageTwistLoad(url, timeoutMs = 9000) {
+      return new Promise(resolve => {
+        const img = new Image();
+        let finished = false;
+        const finish = ok => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(timer);
+          img.onload = img.onerror = null;
+          resolve(ok);
+        };
+        const timer = setTimeout(() => finish(false), timeoutMs);
+        img.onload = () => finish(img.naturalWidth > 0 && img.naturalHeight > 0);
+        img.onerror = () => finish(false);
+        img.src = url;
+      });
+    }
+
+    /* HIB 3.1.266: A dedicated FIFO for ImageTwist hover prefetch.
+     * The generic background resolver has one owned-tab slot. Starting
+     * every hover request concurrently left old work competing with new
+     * requests and made the visible spinner/ready state unpredictable.
+     * Every queued URL retains one promise until its scan completes.
+     * Right-click can await that same promise without a duplicate scan.
+     */
+    const hib266ImageTwistQueue = [];
+    let hib266ImageTwistDraining = false;
+    async function hib266DrainImageTwistQueue() {
+      if (hib266ImageTwistDraining) return;
+      hib266ImageTwistDraining = true;
+      try {
+        while (hib266ImageTwistQueue.length) {
+          const entry = hib266ImageTwistQueue.shift();
+          const href = entry.href;
+          let url = "";
+          try {
+            const cached = hib263ImageTwistReady.get(href);
+            if (cached && hib257ImageTwistVerified(cached)) {
+              url = cached;
+            } else {
+              const r = await browser.runtime.sendMessage({
+                type: "hib-v2-resolve-generic", pageUrl: href
+              });
+              const candidate = r && r.ok && typeof r.fullUrl === "string"
+                ? r.fullUrl : "";
+              /* 3.1.268: The generic background scanner already selects
+               * a strong image candidate in two separate polls inside
+               * ImageTwist. Re-loading it as an Image on Sukebei creates
+               * a redundant cross-origin/hotlink test and can reject a
+               * valid result. The gallery itself owns final display.
+               * Never accept unrelated hosts or wrapper page URLs.
+               */
+              if (!hib257ImageTwistVerified(candidate)) {
+                throw new Error(String(r && r.error ||
+                  "No ImageTwist direct-image candidate"));
+              }
+              url = candidate;
+            }
+            hib257ImageTwistMark(href, url);
+            hib257ImageTwistRetryAfter.delete(href);
+            hibImgTrace("IMAGETWIST_HOVER_READY", { href, image: url });
+          } catch (error) {
+            /* HIB 3.1.270: Some ImageTwist pages are slow to serve their
+             * main image. Give each failed URL ONE second attempt, but
+             * append it behind already queued URLs rather than blocking
+             * newer hover requests. Keep the original promise and spinner.
+             * Never retry permanent/host-down failures here. */
+            const reason = String(error).slice(0, 180);
+            if (!entry.attempt && !/host is down|invalid generic wrapper/i.test(reason)) {
+              entry.attempt = 1;
+              hib266ImageTwistQueue.push(entry);
+              for (const a of document.querySelectorAll('a[href]')) {
+                if (a.href === href || a.dataset.tihOriginalHref === href) {
+                  a.dataset.hibV269ScanState = "retry-queued";
+                  a.dataset.hibV270ScanAttempts = "1";
+                }
+              }
+              hibImgTrace("IMAGETWIST_RETRY_QUEUED", { href, error: reason });
+              continue;
+            }
+            /* One bounded retry exhausted: fail and advance the queue.
+             * The dash remains success-only and the cooldown prevents
+             * infinite rescanning when the pointer returns. */
+            hib257ImageTwistRetryAfter.set(href, Date.now() + 120000);
+            hib265ImageTwistClearForHref(href);
+            for (const a of document.querySelectorAll('a[href]')) {
+              if (a.href === href || a.dataset.tihOriginalHref === href) {
+                a.dataset.hibV269ScanState = "failed";
+                a.dataset.hibV269ScanError = String(error).slice(0, 140);
+              }
+            }
+            hibImgTrace("IMAGETWIST_HOVER_FAILED", {
+              href, error: String(error).slice(0, 140)
+            });
+          } finally {
+            /* A requeued job still owns its original promise. */
+            if (!entry.attempt || url ||
+                hib257ImageTwistRetryAfter.has(href)) {
+              hib257ImageTwistJobs.delete(href);
+              entry.finish(url);
+            }
+          }
+        }
+      } finally {
+        hib266ImageTwistDraining = false;
+        // A hover can enqueue while the previous worker completes.
+        if (hib266ImageTwistQueue.length)
+          Promise.resolve().then(hib266DrainImageTwistQueue);
+      }
+    }
+    function hib257ImageTwistPrefetch(href) {
+      if (!hib257IsImageTwist(href)) return null;
+      const fromSite = hib272ImageTwistSiteRead(href);
+      if (fromSite && !hib263ImageTwistReady.has(href))
+        hib257ImageTwistMark(href, fromSite);
+      const cached = hib263ImageTwistReady.get(href);
+      if (cached && hib257ImageTwistVerified(cached)) {
+        hib257ImageTwistMark(href, cached);
+        return Promise.resolve(cached);
+      }
+      if (hib257ImageTwistJobs.has(href))
+        return hib257ImageTwistJobs.get(href);
+      if (Date.now() < (hib257ImageTwistRetryAfter.get(href) || 0))
+        return null;
+      let finish;
+      const job = new Promise(resolve => { finish = resolve; });
+      hib257ImageTwistJobs.set(href, job);
+      for (const a of document.querySelectorAll('a[href]')) {
+        if (a.href === href || a.dataset.tihOriginalHref === href) {
+          a.dataset.hibV269ScanState = "pending";
+          delete a.dataset.hibV269ScanError;
+          hib265ImageTwistSpinner(a, href);
+        }
+      }
+      hib266ImageTwistQueue.push({ href, finish });
+      hibImgTrace("IMAGETWIST_HOVER_QUEUED", {
+        href, queued: hib266ImageTwistQueue.length
+      });
+      Promise.resolve().then(hib266DrainImageTwistQueue);
+      return job;
+    }
+
+    document.addEventListener("pointerover", ev => {
+      const node = ev.target instanceof Element ? ev.target : null;
+      const anchor = node && node.closest("a[href]");
+      if (!anchor) return;
+      const href = anchor.dataset.tihOriginalHref || anchor.href;
+      /* Both linked thumbnails and plain text ImageTwist URLs prefetch. */
+      if (hib257IsImageTwist(href)) {
+        const already = anchor.dataset.tihFullImage ||
+          anchor.dataset.hibV257ImagetwistFullUrl || "";
+        if ((anchor.dataset.hibV2GenericReady === "1" ||
+             anchor.dataset.hibV257ImagetwistReady === "1") &&
+            hib257ImageTwistVerified(already)) {
+          hib257ImageTwistMark(href, already);
+        } else if (hib263ImageTwistReady.has(href)) {
+          hib257ImageTwistMark(href, hib263ImageTwistReady.get(href));
+        } else {
+          /* Every hovered URL gets its own indicator even when that
+           * request is queued behind scans from other links. */
+          const pending = hib257ImageTwistPrefetch(href);
+          if (pending) hib265ImageTwistSpinner(anchor, href);
+          else hib265ImageTwistClearSpinner(anchor);
+        }
+      }
+    }, true);
+
+    /* HIB 3.1.258: Direct image links never pass through generic-wrapper
+     * resolution. On hover, verify the linked resource really decodes as an
+     * image and mark readiness. This includes WordPress image proxies such as
+     * i2.wp.com/s1.imgpv.com/...jpg?ssl=1. Only the hovered image is checked.
+     * A .jpg wrapper returning HTML does NOT receive a false-ready dash.
+     */
+    const hibV258DirectJobs = new Map();
+    const hibV258DirectVerified = new Set();
+    const hibV258DirectRetryAfter = new Map();
+
+    function hibV258MarkDirectReady(href) {
+      for (const a of document.querySelectorAll('a[href]')) {
+        if (a.href !== href) continue;
+        a.dataset.hibV258DirectReady = '1';
+        a.dataset.hibV258DirectFullUrl = href;
+      }
+    }
+
+    function hibV258VerifyDirect(href) {
+      if (hibV258DirectVerified.has(href)) {
+        hibV258MarkDirectReady(href);
+        return Promise.resolve(true);
+      }
+      if (hibV258DirectJobs.has(href)) return hibV258DirectJobs.get(href);
+      if (Date.now() < (hibV258DirectRetryAfter.get(href) || 0))
+        return Promise.resolve(false);
+      const work = (async () => {
+        const ok = await hib257ImageTwistLoad(href, 9000);
+        if (ok) {
+          hibV258DirectVerified.add(href);
+          hibV258MarkDirectReady(href);
+          hibImgTrace('DIRECT_IMAGE_HOVER_READY', { image: href });
+        } else {
+          hibV258DirectRetryAfter.set(href, Date.now() + 5000);
+        }
+        return ok;
+      })().catch(error => {
+        hibV258DirectRetryAfter.set(href, Date.now() + 5000);
+        hibImgTrace('DIRECT_IMAGE_HOVER_FAILED', {
+          image: href, error: String(error).slice(0, 120)
+        });
+        return false;
+      }).finally(() => hibV258DirectJobs.delete(href));
+      hibV258DirectJobs.set(href, work);
+      return work;
+    }
+
+    document.addEventListener('pointerover', ev => {
+      const node = ev.target instanceof Element ? ev.target : null;
+      const a = node && node.closest('a[href]');
+      if (!a || !isPic(a.href)) return;
+      const t = targetOf(node, typeof ev.composedPath === 'function'
+        ? ev.composedPath() : null);
+      if (!t || t.kind !== 'page' || t.href !== a.href) return;
+      // The displayed image may already be the verified destination. Avoid
+      // a second network fetch when this exact image is decoded in the DOM.
+      const img = a.querySelector('img');
+      const displayed = img && (img.currentSrc || img.src);
+      if (displayed === a.href && img.complete && img.naturalWidth > 0) {
+        hibV258DirectVerified.add(a.href);
+        hibV258MarkDirectReady(a.href);
+        return;
+      }
+      hibV258VerifyDirect(a.href);
+    }, true);
+
     window.addEventListener("contextmenu", async ev => {
       const t = mine(ev);
       if (!t) {
@@ -1002,14 +1481,29 @@
           try {
             const path = typeof ev.composedPath === "function" ? ev.composedPath().filter(n => n instanceof Element) : [];
             const th = path.find(n => n.matches && n.matches(REDDIT_POST));
-            if (th) hibImgTrace("GALLERY_IGNORED", { id: String(th.getAttribute("data-fullname") || th.id || "").slice(0, 20), domain: th.getAttribute("data-domain") || th.getAttribute("domain") || "", postType: th.getAttribute("post-type") || "", video: redditDomVideo(th), path: path.slice(0, 7).map(n => n.tagName.toLowerCase()).join(">") });
+            if (th) if (false) /* HIB318_QUIET */ hibImgTrace("GALLERY_IGNORED", { id: String(th.getAttribute("data-fullname") || th.id || "").slice(0, 20), domain: th.getAttribute("data-domain") || th.getAttribute("domain") || "", postType: th.getAttribute("post-type") || "", video: redditDomVideo(th), path: path.slice(0, 7).map(n => n.tagName.toLowerCase()).join(">") });
           } catch (e) {}
         }
         return;
       }
       ev.preventDefault(); ev.stopPropagation();
+      /* HIB395_GALLERY_YIELDS_TO_PLAYER: on Windows the contextmenu event of a right-click comes on button-UP, after the video player already started opening
+       * from the same click's pointerdown. Which script sees that contextmenu first depends on load order, so the player's own claim cannot always stop this
+       * handler. The gallery search can also take seconds (a linked page is loaded in a background tab), so the gallery used to open over a player that
+       * was by then playing. If the video player is open now, or opens at any moment before the pictures are ready, no gallery is opened. */
+      const playerOpen = () => { try { return !!window.__hibUnifiedPlayerIsOpen?.(); } catch (e) { return false; } };
+      if (playerOpen()) { hibImgTrace("GALLERY_PLAYER_OWNS_CLICK", { when: "start" }); return; }
+      let playerSeen = false;
+      const playerWatch = setInterval(() => { if (playerOpen()) playerSeen = true; }, 150);
+      try {
       hibImgSuppressImagus(6000);
-      hibImgTrace("GALLERY_RIGHT_CLICK", { kind: t.kind, href: String(t.href).slice(0, 200) });
+      /* RC386_IMAGE_HANDLER_OWNERSHIP_V1:
+       * This handler claimed the right-click. No media URL is recorded. */
+      hibImgTrace("HANDLER_CLAIMED", {
+        kind: String(t.kind || "unknown").slice(0, 30),
+        node: String(t.node?.tagName || "unknown").slice(0, 20),
+        shift: ev.shiftKey === true
+      });
       for (const k of Object.keys(upgrades)) delete upgrades[k];
       coverFallback = "";
       let urls = [], start = 0, key = t.href;
@@ -1039,12 +1533,378 @@
             hibImgTrace("GALLERY_PAGE_COLLECT", { pictures: urls.length, start });
           }
         }
+        /* HIB 3.1.257: After an ImageTwist hover scan succeeds,
+         * skip both the wrapper-image probe and the duplicate generic scan.
+         * If right-click races the hover scan, wait for that same job.
+         *
+         * HIB394_IMAGETWIST_SINGLE_COLLECT_UNWRAP: __hibImgCollect() (the
+         * shared generic finder) does not know ImageTwist wrapper pages from
+         * real pictures, so on a sukebei-style page with exactly one link it
+         * returns that one wrapper href as if it were already a usable
+         * picture - urls.length is 1, not 0, so this whole ImageTwist-aware
+         * block used to be skipped entirely and the still-wrapped URL went
+         * straight to GALLERY_SINGLE_IN_PAGE_FALLBACK unresolved (viewer
+         * shows naturalResolution [0,0]). Also enter this block when the
+         * single collected url is an unverified ImageTwist wrapper.
+         */
+        if (
+          (
+            !urls.length ||
+            (
+              urls.length === 1 &&
+              hib257IsImageTwist(urls[0]) &&
+              !hib257ImageTwistVerified(urls[0])
+            )
+          ) &&
+          t.kind === "page"
+        ) {
+          const a = t.node && t.node.closest && t.node.closest("a[href]");
+          const original = (
+            a && (
+              a.dataset.tihOriginalHref || a.href
+            )
+          ) || urls[0];
+          if (original && hib257IsImageTwist(original)) {
+            let fullUrl = hib272ImageTwistSiteRead(original) ||
+              hib263ImageTwistReady.get(original) ||
+              (a && a.dataset.hibV257ImagetwistFullUrl) || "";
+            if (!fullUrl && a && a.dataset.hibV2GenericState === "resolved") {
+              fullUrl = a.dataset.tihFullImage || "";
+            }
+            if (hib257ImageTwistVerified(fullUrl)) {
+              hib257ImageTwistMark(original, fullUrl);
+            }
+            if (!fullUrl) {
+              const pending = hib257ImageTwistJobs.get(original) ||
+                hib257ImageTwistPrefetch(original);
+              if (pending) fullUrl = await pending;
+              /* HIB394_IMAGETWIST_RIGHTCLICK_SPINNER_CLEAR: the queue drain
+               * (hib266DrainImageTwistQueue) already calls
+               * hib257ImageTwistMark() on success, which clears the hover
+               * spinner - but it re-derives the anchor by searching the DOM
+               * for a href match, and can miss this exact anchor (e.g. after
+               * a re-render, or an href/dataset mismatch). `a` is the live
+               * anchor the user is hovering/right-clicking right now - mark
+               * it directly so its spinner is guaranteed to clear once this
+               * await resolves, even if the queue's own pass already did (or
+               * failed to).
+               */
+              if (hib257ImageTwistVerified(fullUrl)) {
+                hib257ImageTwistMark(original, fullUrl);
+              }
+              else if (a) {
+                hib265ImageTwistClearSpinner(a);
+              }
+            }
+            if (hib257ImageTwistVerified(fullUrl)) {
+              urls = [fullUrl];
+              start = 0;
+              key = fullUrl;
+              hibImgTrace("IMAGETWIST_CACHED_RIGHT_CLICK", {
+                href: original, image: fullUrl
+              });
+            }
+          }
+        }
+        /* HIB 3.1.261: Reuse a completed generic or XXPICS hover scan.
+         * These resolvers already verified the image and replaced the
+         * original wrapper URL on the anchor. Do not make a second request
+         * merely because the link contains text rather than a thumbnail.
+         */
+        if (!urls.length && t.kind === "page") {
+          const a = t.node && t.node.closest && t.node.closest("a[href]");
+          const genericReady = a && (
+            a.dataset.hibV2GenericReady === "1" ||
+            a.dataset.hibV2XxPicsReady === "1"
+          );
+          const direct = a && (a.dataset.tihFullImage || a.href);
+          if (genericReady && direct &&
+              (isPic(direct) || hib257ImageTwistVerified(direct)) &&
+              (direct === a.href || a.dataset.tihFullImage === direct)) {
+            urls = [direct];
+            start = 0;
+            key = direct;
+            hibImgTrace("READY_URL_CACHED_RIGHT_CLICK", { image: direct });
+          }
+        }
+        /* HIB 3.1.258: A direct-image href already decoded on hover
+         * must not be fetched and verified again on right-click. Preserve
+         * existing multi-image gallery selection when already collected.
+         */
+        if (!urls.length && t.kind === 'page' &&
+            hibV258DirectVerified.has(t.href)) {
+          urls = [t.href];
+          start = 0;
+          key = t.href;
+          hibImgTrace('DIRECT_IMAGE_CACHED_RIGHT_CLICK', { image: t.href });
+        }
+        /* Image-looking URLs are not necessarily image resources.
+         * First decode the candidate. A failed URL may be a wrapper page,
+         * including image-host landing URLs whose path ends in .jpg.
+         * Preserve successfully collected galleries unchanged. */
+        if (!urls.length && t.kind === "page" && isPic(t.href)) {
+          const verifyGalleryImage = (candidate, timeoutMs = 9000) =>
+            new Promise(resolve => {
+              if (typeof candidate !== "string" ||
+                  !/^https?:\/\//i.test(candidate)) {
+                resolve(false);
+                return;
+              }
+              const probe = new Image();
+              let settled = false;
+              let timer;
+              const finish = ok => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                probe.onload = null;
+                probe.onerror = null;
+                resolve(ok);
+              };
+              timer = setTimeout(() => finish(false), timeoutMs);
+              probe.onload = () => finish(
+                probe.naturalWidth > 0 && probe.naturalHeight > 0
+              );
+              probe.onerror = () => finish(false);
+              probe.src = candidate;
+            });
+
+          let resolved = "";
+          if (await verifyGalleryImage(t.href)) {
+            resolved = t.href;
+            hibImgTrace("GALLERY_DIRECT_IMAGE_VERIFIED", {
+              href: String(t.href).slice(0, 200)
+            });
+          } else {
+            hibImgTrace("GALLERY_WRAPPER_DETECTED", {
+              href: String(t.href).slice(0, 200)
+            });
+            try {
+              const result = await browser.runtime.sendMessage({
+                type: "hib-v2-resolve-generic",
+                pageUrl: t.href
+              });
+              const candidate = result && result.ok &&
+                typeof result.fullUrl === "string" ? result.fullUrl : "";
+              if (candidate && await verifyGalleryImage(candidate)) {
+                resolved = candidate;
+                hibImgTrace("GALLERY_WRAPPER_RESOLVED", {
+                  href: String(t.href).slice(0, 160),
+                  image: candidate.slice(0, 200)
+                });
+              } else {
+                hibImgTrace("GALLERY_WRAPPER_UNRESOLVED", {
+                  href: String(t.href).slice(0, 160),
+                  error: String(result && result.error || "No verified image").slice(0, 160)
+                });
+              }
+            } catch (error) {
+              hibImgTrace("GALLERY_WRAPPER_UNRESOLVED", {
+                href: String(t.href).slice(0, 160),
+                error: String(error).slice(0, 160)
+              });
+            }
+          }
+          if (resolved) {
+            urls = [resolved];
+            start = 0;
+            key = resolved;
+            hibImgTrace("GALLERY_DIRECT_IMAGE_FALLBACK", {
+              href: resolved.slice(0, 200),
+              pictures: 1
+            });
+          }
+        }
       } finally { document.documentElement.style.cursor = ""; }
+      if (playerSeen || playerOpen()) {
+        hibImgTrace("GALLERY_PLAYER_OWNS_CLICK", { when: "after search", pictures: urls.length, stillOpen: playerOpen() });
+        return;
+      }
       const videoPost = REDDIT && [t.id, (() => { try { return redditId(new URL(t.href, location.href).pathname); } catch (e) { return ""; } })(), redditId(location.pathname)].some(i => i && redditVideo.has(i));
       if (urls.length && !videoPost) openList(urls, start, key);
       else if (videoPost) hibImgTrace("GALLERY_REDDIT_VIDEO_SKIPPED", { href: String(t.href).slice(0, 200) });   /* a video: nothing of ours opens (Imagus / the video player handle it) */
       else { hibImgTrace("GALLERY_NO_PICTURES", { href: String(t.href).slice(0, 200) }); toast("HIB: no pictures found"); }
+      } finally { clearInterval(playerWatch); }
     }, true);
+
+    /*
+     * HIB-V289-REDDIT-EXTERNAL-IMAGUS-FAILURE-GATE
+     * For a reddit post whose thumbnail links out to a single external page
+     * (confirmed by its data-domain/domain attribute) that Imagus cannot
+     * preview (a manga/chapter reader that loads its pages through its own
+     * API, not a plain <img> tag): start HIB's own generic page scrape in
+     * the background as soon as the hover begins, and only show it after a
+     * fresh, visible Imagus gray R_js failure on the SAME link - mirroring
+     * the DLsite failure gate further down. Never opens on hover alone.
+     */
+    const hibV289Attempts = new Map();
+    let hibV289ActiveAttempt = null;
+
+    function hibV289ExternalHref(th) {
+      const href = th.getAttribute("content-href") || th.getAttribute("data-url") || "";
+      try { return href ? new URL(href, location.href).href : ""; } catch (e) { return ""; }
+    }
+
+    function hibV289TryOpen(attempt) {
+      if (!attempt || !attempt.failed || attempt.opened || hibV289ActiveAttempt !== attempt) return;
+      // HIB-NO-NETWORK-ON-HOVER: the scrape itself only starts here, once Imagus
+      // has already shown a genuine failure - never eagerly while merely hovering.
+      // (A background tab opened on every hover across a long listing page is
+      // exactly the kind of traffic burst that gets HIB's own IP rate-limited.)
+      if (!attempt.fetching && !attempt.urls) {
+        attempt.fetching = true;
+        dynamicPage(attempt.href).then(fetchedUrls => {
+          attempt.fetching = false;
+          attempt.urls = fetchedUrls || [];
+          if (hibV289ActiveAttempt === attempt && attempt.failed) hibV289TryOpen(attempt);
+        });
+        return;
+      }
+      if (attempt.fetching || !attempt.urls || !attempt.urls.length) return;
+      attempt.opened = true;
+      hibV285OpenGallery({ hibAnyHost: true, hibStart: 0, hibAlts: alts, hibUpgrade: Object.assign({}, upgrades), href: attempt.href, dataset: { hibGallery: JSON.stringify(attempt.urls) } }, true);
+      hibImgTrace("GALLERY_REDDIT_EXTERNAL_FALLBACK", { href: attempt.href.slice(0, 200), pictures: attempt.urls.length });
+    }
+
+    function hibV289Observe(href) {
+      const key = "reddit-ext:" + href;
+      if (hibV289ActiveAttempt && hibV289ActiveAttempt.key === key) return;   /* already watching this link */
+      if (hibV289ActiveAttempt && hibV289ActiveAttempt.timer) {
+        clearInterval(hibV289ActiveAttempt.timer);
+        hibV289ActiveAttempt.timer = null;
+      }
+      let attempt = hibV289Attempts.get(key);
+      if (!attempt) {
+        attempt = { key, href, urls: null, fetching: false, opened: false, failed: false };
+        hibV289Attempts.set(key, attempt);
+      } else {
+        attempt.opened = false;
+        attempt.failed = false;
+      }
+      hibV289ActiveAttempt = attempt;
+      const initial = hibV287LoaderState();
+      attempt.resetSeen = initial.reset;
+      attempt.activitySeen = false;
+      attempt.started = Date.now();
+      const poll = () => {
+        if (hibV289ActiveAttempt !== attempt) { clearInterval(attempt.timer); attempt.timer = null; return; }
+        const loader = hibV287LoaderState();
+        if (loader.reset) attempt.resetSeen = true;
+        if (loader.active && loader.state !== "R_js") attempt.activitySeen = true;
+        if (loader.active && loader.state === "R_js" && (attempt.resetSeen || attempt.activitySeen)) {
+          attempt.failed = true;
+          clearInterval(attempt.timer); attempt.timer = null;
+          hibV289TryOpen(attempt);
+          return;
+        }
+        if (Date.now() - attempt.started >= 18000) { clearInterval(attempt.timer); attempt.timer = null; }
+      };
+      attempt.timer = setInterval(poll, 100);
+      poll();
+    }
+
+    window.addEventListener("mouseover", ev => {
+      if (!REDDIT) return;
+      const path = typeof ev.composedPath === "function" ? ev.composedPath() : null;
+      const chain = path && path.length ? Array.from(path).filter(n => n instanceof Element) :
+        (ev.target instanceof Element ? [ev.target] : []);
+      if (!chain.some(n => { try { return n.matches(REDDIT_PIC); } catch (e) { return false; } })) return;
+      const th = chain.find(n => { try { return n.matches(REDDIT_POST); } catch (e) { return false; } });
+      if (!th) return;
+      const id = String(th.getAttribute("data-fullname") || th.getAttribute("id") || "").replace(/^t3_/, "").replace(/[^a-z0-9].*$/i, "");
+      if (!id || redditVideo.has(id) || redditDomVideo(th) || !redditDomKnownImageReader(th)) return;
+      const href = hibV289ExternalHref(th);
+      if (!href || !/^https?:/i.test(href)) return;
+      hibV289Observe(href);
+    }, true);
+  })();
+
+  /* 3.1.178: direct single-image IR-first fallback. No network until
+   * fresh IR failure or bounded active resolution timeout on the same target.
+   * Never use a thumbnail URL as a substitute for the original linked file. */
+  (() => {
+    const imagePath = /\.(?:jpe?g|png|gif|webp|avif|bmp|apng)$/i;
+    let active = null;
+    const stop = () => { if (active) clearInterval(active.timer); active = null; };
+    const direct = value => {
+      if (!value) return "";
+      try { const u = new URL(value, location.href); return /^https?:$/.test(u.protocol) && imagePath.test(u.pathname) ? u.href : ""; }
+      catch (_) { return ""; }
+    };
+    function target(ev) {
+      const path = ev.composedPath().filter(n => n instanceof Element);
+      if (path.some(n => n.id === "hib-v285-native-gallery" || n.id === "imagus-popup")) return null;
+      const a = path.find(n => n.matches("a[href]"));
+      const post = /(^|\.)reddit\.com$/i.test(location.hostname) && path.find(n => n.matches('.thing[data-fullname], shreddit-post, [data-fullname^="t3_"]'));
+      if (post && path.some(n => n.matches('img, picture, a.thumbnail, .thumbnail, faceplate-img, [slot="thumbnail"], [slot="post-media-container"]'))) {
+        const url = direct(post.getAttribute("data-url") || post.getAttribute("content-href") || "");
+        if (url) return { node: a || path[0], url };
+      }
+      if (a) { const url = direct(a.href); if (url) return { node: a, url }; }
+      return null;
+    }
+    function previewReady() {
+      const p = hibImgFindById(document, "imagus-popup");
+      if (!p || !p.getClientRects().length) return false;
+      const st = getComputedStyle(p);
+      if (st.visibility === "hidden" || Number(st.opacity) <= 0.05) return false;
+      return Array.from(p.querySelectorAll("img,video,audio")).some(m => m.tagName === "IMG" ? m.complete && m.naturalWidth > 0 : m.readyState >= 1);
+    }
+    function ownPreview(overlay) {
+      const saved = new Map();
+      const hide = () => {
+        for (const id of ["imagus-popup", "imagus-loader"]) {
+          const el = hibImgFindById(document, id);
+          if (!el) continue;
+          if (!saved.has(el)) saved.set(el, [el.style.getPropertyValue("display"), el.style.getPropertyPriority("display")]);
+          if (el.style.getPropertyValue("display") !== "none" || el.style.getPropertyPriority("display") !== "important") el.style.setProperty("display", "none", "important");
+        }
+      };
+      hide();
+      const timer = setInterval(hide, 100);
+      overlay.hibIRCleanup = () => {
+        clearInterval(timer);
+        for (const [el, [value, priority]] of saved) {
+          if (el.style.getPropertyValue("display") !== "none" || el.style.getPropertyPriority("display") !== "important") continue;
+          if (value) el.style.setProperty("display", value, priority); else el.style.removeProperty("display");
+        }
+      };
+    }
+    function start(ev) {
+      /* Sukebei isolation test: retain original wrapper workflow. */
+      if (location.hostname === "sukebei.nyaa.si") return;
+      if (!ev.isTrusted || document.getElementById("hib-v285-native-gallery")) return;
+      const t = target(ev);
+      if (!t) { stop(); return; }
+      if (active && active.node === t.node && active.url === t.url) return;
+      stop();
+      const initial = hibV287LoaderState();
+      const a = { ...t, started: Date.now(), reset: initial.reset, activity: false, initial: initial.state };
+      active = a;
+      a.timer = setInterval(() => {
+        if (active !== a) return;
+        if (!a.node.isConnected || !a.node.matches(":hover") || document.hidden || document.getElementById("hib-v285-native-gallery")) { stop(); return; }
+        if (previewReady()) { stop(); return; }
+        const loader = hibV287LoaderState();
+        if (loader.reset) a.reset = true;
+        if (loader.active && loader.state !== "R_js" && (a.reset || loader.state !== a.initial)) a.activity = true;
+        const failure = loader.active && loader.state === "R_js" && (a.reset || a.activity);
+        const timeout = a.activity && Date.now() - a.started >= 6000;
+        if (!failure) { if (Date.now() - a.started >= 18000) stop(); return; }
+        stop();
+        hibImgTrace("GALLERY_SINGLE_IR_FALLBACK", { href: a.url, reason: "R_js" });
+        hibV285OpenGallery({ hibAnyHost: true, href: a.url, dataset: { hibGallery: JSON.stringify([a.url]) } }, true);
+        const overlay = document.getElementById("hib-v285-native-gallery");
+        if (overlay) ownPreview(overlay);
+      }, 200);
+    }
+    window.addEventListener("mouseover", start, true);
+    window.addEventListener("contextmenu", start, true);
+    window.addEventListener("mouseout", ev => {
+      if (active && (!ev.relatedTarget || !active.node.contains(ev.relatedTarget))) stop();
+    }, true);
+    window.addEventListener("blur", stop);
+    window.addEventListener("pagehide", stop);
   })();
 
   /*
@@ -1156,7 +2016,7 @@
     const anchor = hibV287ReadyAnchor(attempt.key);
     if (!anchor) return;
     attempt.opened = true;
-    hibV285OpenGallery(anchor);
+    hibV285OpenGallery(anchor, true);
     if (document.getElementById("hib-v285-native-gallery")) {
       hibV288DismissGrayLoader();
     }
@@ -1282,6 +2142,33 @@
        * The final href remains the original DLsite URL,
        * allowing the gallery Sieve to match normally.
        */
+
+      // HIB343_DLSITE_VIDEO: dataset survives cloneNode(true).
+      delete anchor.dataset.hibDlsiteVideo;
+      try {
+        const raw = result.videoPreview?.url;
+        if (typeof raw === "string") {
+          const u = new URL(raw);
+          if (u.protocol === "https:" &&
+              (
+                /(?:^|\.)dlsite\.(?:com|jp)$/i.test(u.hostname) ||
+                u.hostname.toLowerCase() === "file.chobit.cc"
+              ) &&
+              /\.mp4$/i.test(u.pathname)) {
+            anchor.dataset.hibDlsiteVideo = u.href;
+            // HIB344_CHOBIT: optional verified thumbnail.
+            delete anchor.dataset.hibDlsiteVideoPoster;
+            try {
+              const poster = new URL(result.videoPreview?.poster);
+              if (poster.protocol === "https:" &&
+                  poster.hostname.toLowerCase() === "file.chobit.cc" &&
+                  /\.(?:jpe?g|png|webp)$/i.test(poster.pathname))
+                anchor.dataset.hibDlsiteVideoPoster = poster.href;
+            } catch (_) {}
+          }
+        }
+      } catch (_) {}
+
       const hibV284OriginalHref =
         anchor.dataset.hibOriginalHref || anchor.href;
 
@@ -1558,6 +2445,196 @@
       );
   }
 
+
+  /* HIB 3.1.253: Gallery cache belongs to the source website.
+   * HIB preferences remain in browser.storage.local.
+   */
+  const HIB253_SITE_CACHE_PREFIX = "hib253DlsiteGalleryV1:";
+
+  function hib253ValidGallery(result, url) {
+    return !!(
+      result &&
+      result.ok === true &&
+      result.pageUrl === url &&
+      typeof result.mainUrl === "string" &&
+      /^https:\/\/img\.dlsite\.jp\//i.test(result.mainUrl) &&
+      Array.isArray(result.galleryUrls) &&
+      result.galleryUrls.length > 0 &&
+      result.galleryUrls.length <= 300 &&
+      result.galleryUrls.every(value =>
+        typeof value === "string" &&
+        /^https:\/\/img\.dlsite\.jp\//i.test(value)
+      )
+    );
+  }
+
+  async function hib253SiteCacheResolve(target, resolve) {
+    if (target.kind === 'xxpics') {
+      const key = 'xxpics:' + target.url;
+
+      const valid = result => {
+        if (!result || result.ok !== true ||
+            result.pageUrl !== target.url ||
+            result.productId !== target.productId ||
+            typeof result.fullUrl !== 'string') return false;
+
+        try {
+          const image = new URL(result.fullUrl);
+          return image.protocol === 'https:' &&
+            /\.(?:jpe?g|png|gif|webp|avif|bmp)$/i.test(image.pathname);
+        } catch (_) {
+          return false;
+        }
+      };
+
+      try {
+        const cached = await browser.runtime.sendMessage({
+          type: 'hib292-media-get',
+          key
+        });
+
+        if (valid(cached)) {
+          console.info('[HIB XXPics cache] HIT', target.productId);
+          return cached;
+        }
+      } catch (error) {
+        console.warn('[HIB XXPics cache] Read failed:', String(error));
+      }
+
+      const result = await resolve();
+
+      if (valid(result)) {
+        try {
+          const stored = {
+            ...result,
+            galleryUrls: [result.fullUrl]
+          };
+
+          const accepted = await browser.runtime.sendMessage({
+            type: 'hib292-media-put',
+            key,
+            value: stored
+          });
+
+          console.info('[HIB XXPics cache] WRITE', {
+            productId: target.productId,
+            accepted: accepted === true
+          });
+        } catch (error) {
+          console.warn('[HIB XXPics cache] Write failed:', String(error));
+        }
+      }
+
+      return result;
+    }
+
+    if (target.kind !== 'dlsite') return resolve();
+
+    // HIB346_GENERIC_VIDEO_ENRICHMENT
+    // Image references remain in CacheStorage. A CONFIRMED video is trusted
+    // for a few hours (HIB353_SHORTER_TRUST - 3h is plenty for any cache
+    // here). A missing video is retried much sooner (HIB350_VIDEO_RETRY):
+    // chobit's iframe can inject a couple of seconds after the image gallery
+    // settles (slower on heavily ad-tracked pages), so the very first hover
+    // can race it and miss - treating that miss exactly like a verified
+    // "no video" for hours locked out every later hover too.
+    const key = 'dlsite:' + target.url;
+    const confirmedVideoTrustMs = 3 * 60 * 60 * 1000;
+    const noVideoRetryMs = 2 * 60 * 1000;
+    let cached = null;
+
+    const hasVideo = value => {
+      try {
+        const raw = value?.videoPreview?.url;
+        const url = new URL(raw);
+        return url.protocol === 'https:' &&
+          /\.mp4$/i.test(url.pathname) &&
+          (/(?:^|\.)dlsite\.(?:com|jp)$/i.test(url.hostname) ||
+           url.hostname.toLowerCase() === 'file.chobit.cc');
+      } catch (_) {
+        return false;
+      }
+    };
+
+    try {
+      const value = await browser.runtime.sendMessage({
+        type: 'hib292-media-get', key
+      });
+      if (hib253ValidGallery(value, target.url)) cached = value;
+    } catch (error) {
+      console.warn('[HIB346] Cache read failed',
+        target.productId, String(error));
+    }
+
+    if (cached) {
+      const checkedAt = Number(cached.hib347VideoCheckedAt) || 0;
+      const videoConfirmed = hasVideo(cached);
+      const checkedRecently = checkedAt > 0 &&
+        Date.now() >= checkedAt &&
+        Date.now() - checkedAt < (videoConfirmed ? confirmedVideoTrustMs : noVideoRetryMs);
+
+      if (videoConfirmed || checkedRecently) {
+        console.info('[HIB346] CACHE HIT', {
+          productId:target.productId,
+          images:cached.galleryUrls.length,
+          video:hasVideo(cached)
+        });
+        return cached;
+      }
+
+      console.info('[HIB346] VIDEO ENRICHMENT', target.productId);
+    }
+
+    let scanned;
+    try {
+      scanned = await resolve();
+    } catch (error) {
+      if (cached) {
+        console.warn('[HIB346] Scan failed; cached images preserved',
+          target.productId, String(error));
+        return cached;
+      }
+      throw error;
+    }
+
+    if (!hib253ValidGallery(scanned, target.url)) {
+      if (cached) {
+        console.warn('[HIB346] Invalid scan; cached images preserved',
+          target.productId);
+        return cached;
+      }
+      return scanned;
+    }
+
+    const result = cached ? {
+      ...cached,
+      videoPreview:hasVideo(scanned)
+        ? scanned.videoPreview
+        : (cached.videoPreview || null),
+      hib347VideoCheckedAt:Date.now()
+    } : {
+      ...scanned,
+      hib347VideoCheckedAt:Date.now()
+    };
+
+    try {
+      const accepted = await browser.runtime.sendMessage({
+        type:'hib292-media-put', key, value:result
+      });
+      console.info('[HIB346] CACHE WRITE', {
+        productId:target.productId,
+        accepted:accepted === true,
+        images:result.galleryUrls.length,
+        video:hasVideo(result)
+      });
+    } catch (error) {
+      console.warn('[HIB346] Cache write failed',
+        target.productId, String(error));
+    }
+
+    return result;
+  }
+
   async function resolveTarget(
     anchor,
     target,
@@ -1624,7 +2701,7 @@
 
     try {
       result =
-        await browser.runtime.sendMessage({
+        await hib253SiteCacheResolve(target, () => browser.runtime.sendMessage({
           type:
             target.kind ===
               "dlsite"
@@ -1636,7 +2713,7 @@
 
           productId:
             target.productId
-        });
+        }));
     }
     catch (error) {
       state.status =
@@ -1971,7 +3048,7 @@
         .toLowerCase()
         .replace(/^www\./, "");
 
-    if (host !== "ouo.io") {
+    if (!hib277HostMatches(host, "ouo.io")) {
       return null;
     }
 
@@ -2356,7 +3433,7 @@
     true
   );
 
-  console.log(
+  if (false) /* HIB318_QUIET */ console.log(
     "[HIB v2.1.5 chain] OUO hover handler loaded"
   );
 })();
@@ -2409,10 +3486,7 @@
         .replace(/^www\./, "");
 
     if (
-      host !== "imgpv.com" &&
-      !host.endsWith(
-        ".imgpv.com"
-      )
+      !hib277HostMatches(host, "imgpv.com")
     ) {
       return null;
     }
@@ -2910,14 +3984,35 @@
     let result;
 
     try {
-      result =
-        await browser.runtime.sendMessage({
-          type:
-            "hib-v2-resolve-imgpv",
+      const cached = await browser.runtime.sendMessage({
+        type: "hib292-media-get",
+        key: target.key
+      }).catch(() => null);
 
-          pageUrl:
-            target.url
+      const cachedUrl =
+        cached && cached.pageUrl === target.url &&
+        Array.isArray(cached.galleryUrls) &&
+        cached.galleryUrls.length === 1 &&
+        cached.galleryUrls[0] === cached.fullUrl &&
+        typeof cached.fullUrl === "string" &&
+        /^https:\/\//i.test(cached.fullUrl)
+          ? cached.fullUrl : null;
+
+      if (cachedUrl) {
+        result = {
+          ok: true,
+          pageUrl: target.url,
+          fullUrl: cachedUrl,
+          layoutFallback: cached.layoutFallback === true,
+          source: "hib-cache-storage"
+        };
+        console.info("[HIB ImgPV cache] HIT", target.url);
+      } else {
+        result = await browser.runtime.sendMessage({
+          type: "hib-v2-resolve-imgpv",
+          pageUrl: target.url
         });
+      }
     }
     catch (error) {
       states.delete(
@@ -3025,6 +4120,21 @@
       "x" +
       verification.height
     );
+
+    if (result.source !== "hib-cache-storage") {
+      void browser.runtime.sendMessage({
+        type: "hib292-media-put",
+        key: target.key,
+        value: {
+          pageUrl: target.url,
+          fullUrl: result.fullUrl,
+          layoutFallback: result.layoutFallback === true,
+          galleryUrls: [result.fullUrl]
+        }
+      }).catch(error => {
+        console.warn("[HIB ImgPV cache] Write failed:", String(error));
+      });
+    }
 
     const anchors =
       [];
@@ -3230,7 +4340,7 @@
     true
   );
 
-  console.log(
+  if (false) /* HIB318_QUIET */ console.log(
     "[HIB v2.1.5 ImgPV] isolated handler loaded"
   );
 })();
@@ -3378,28 +4488,25 @@
       );
 
     if (
-      host === "dlsite.com"
+      hib277HostMatches(host, "dlsite.com")
     ) {
       return "dlsite";
     }
 
     if (
-      host === "xxpics.org"
+      hib277HostMatches(host, "xxpics.org")
     ) {
       return "xxpics";
     }
 
     if (
-      host === "ouo.io"
+      hib277HostMatches(host, "ouo.io")
     ) {
       return "ouo";
     }
 
     if (
-      host === "imgpv.com" ||
-      host.endsWith(
-        ".imgpv.com"
-      )
+      hib277HostMatches(host, "imgpv.com")
     ) {
       return "imgpv";
     }
@@ -4026,13 +5133,44 @@
       "hib-v231-ready-style";
 
     style.textContent = `
-      a[data-hib-v2-generic-ready="1"] img {
-        outline: 2px dashed currentColor !important;
+      /* HIB 3.1.247: DLsite product links are right-clickable before
+         resolution (any product-id prefix, not just RJ - HIB372).
+         Mark hover immediately; do not depend on cache or spinner state. */
+      a[href*="dlsite.com"][href*="/product_id/" i]:hover {
+        outline: 2px dashed #ff7878 !important;
         outline-offset: 2px !important;
       }
 
-      a[data-hib-v2-generic-ready="1"]:not(:has(img)) {
-        outline: 2px dashed currentColor !important;
+      /* HIB 3.1.248: Sukebei preview images link to Turboimg,
+         separately from the DLsite RJ product link.
+         Indicate right-click support on hover, even before resolution. */
+      a[href*=".turboimg.net/"]:hover img,
+      a[href^="https://turboimg.net/"]:hover img,
+      a[href^="http://turboimg.net/"]:hover img,
+      a[data-hib-v257-imagetwist-ready="1"] img,
+      a[data-hib-v258-direct-ready="1"]:hover img {
+        outline: 2px dashed #ff7878 !important;
+        outline-offset: 2px !important;
+      }
+
+      /* Verified text links across image hosts share the same ready cue. */
+      a[data-hib-v258-direct-ready="1"]:not(:has(img)):hover,
+      a[data-hib-v257-imagetwist-ready="1"]:not(:has(img)) {
+        /* HIB 3.1.270: Successful cached scans must remain visibly ready
+         * even after the mouse leaves the link. */
+        outline: 2px dashed #ff7878 !important;
+        outline-offset: 2px !important;
+      }
+
+      a[data-hib-v2-generic-ready="1"] img,
+      a[data-hib-v2-ready="1"] img {
+        outline: 2px dashed #ff7878 !important;
+        outline-offset: 2px !important;
+      }
+
+      a[data-hib-v2-generic-ready="1"]:not(:has(img)),
+      a[data-hib-v2-ready="1"]:not(:has(img)) {
+        outline: 2px dashed #ff7878 !important;
         outline-offset: 2px !important;
       }
     `;
@@ -4955,7 +6093,7 @@
         originalUrl
       );
 
-      console.log(
+      if (false) /* HIB318_QUIET */ console.log(
         "[HIB v2.1.5 generic] NATIVE MEDIA VISIBLE:",
         originalUrl
       );
@@ -5886,7 +7024,7 @@ async function hibV222WaitForNativePreview(
         originalUrl
       )
     ) {
-      console.log(
+      if (false) /* HIB318_QUIET */ console.log(
         "[HIB v2.1.5 generic] NATIVE SUCCESS - resolver not needed:",
         originalUrl
       );
@@ -5906,7 +7044,7 @@ async function hibV222WaitForNativePreview(
         anchor
       )
     ) {
-      console.log(
+      if (false) /* HIB318_QUIET */ console.log(
         "[HIB v2.1.5 generic] hover ended during native grace; resolver cancelled:",
         originalUrl
       );
@@ -5935,7 +7073,7 @@ async function hibV222WaitForNativePreview(
       originalUrl
     )
   ) {
-    console.log(
+    if (false) /* HIB318_QUIET */ console.log(
       "[HIB v2.1.5 generic] NATIVE SUCCESS at grace boundary - resolver not needed:",
       originalUrl
     );
@@ -6055,6 +7193,14 @@ async function hibV222WaitForNativePreview(
     originalUrl,
     reason
   ) {
+    /* HIB 3.1.269: ImageTwist belongs to the dedicated on-hover FIFO
+     * in the gallery handler. The old Imagus generic fallback could
+     * start a second tab for the same link, monopolizing the global
+     * generic resolver and starving this queue. Other hosts unchanged. */
+    try {
+      if (/(^|\.)imagetwist\.com$/i.test(
+          new URL(originalUrl).hostname)) return;
+    } catch (_) {}
     if (
       !anchor ||
       !anchor.isConnected
@@ -6842,6 +7988,8 @@ async function hibV222WaitForNativePreview(
       return;
     }
 
+    if (window.__hibGetchuMatch?.(url)) return;
+
     const known =
       knownKind(
         url
@@ -6937,9 +8085,189 @@ async function hibV222WaitForNativePreview(
     true
   );
 
-  console.log(
+  if (false) /* HIB318_QUIET */ console.log(
     "[HIB v2.1.5 generic] fallback handler loaded"
   );
 })();
 
 /* ===== END IMAGE SECTION - hib_img_content.js ===== */
+
+/* HIB 3.1.283 — Getchu product->large sample gallery on image-enabled sites.
+ * Cache is the SOURCE website's localStorage, cleared with its site data. */
+(() => {
+  if (window.__hib283GetchuInstalled) return;
+  window.__hib283GetchuInstalled = true;
+  const prefix = 'hib283GetchuGalleryV1:';
+  const inflight = new Map();
+  const failedUntil = new Map();
+  const hostMatches = h => h === 'getchu.com' || h.endsWith('.getchu.com');
+  const normalize = value => {
+    try {
+      const u = new URL(value, location.href);
+      if (u.protocol !== 'https:' || !hostMatches(u.hostname.toLowerCase())) return null;
+      // HIB373_GETCHU_SOFT_PHTML: the main product page is /soft.phtml?id=,
+      // not just the sample-image sub-page or the old /item/ style - both
+      // were being recognized but the main page link itself wasn't.
+      let id = (u.pathname.match(/^\/item\/(\d+)\/?$/) || [])[1];
+      if (!id && (u.pathname === '/soft_sampleimage.phtml' || u.pathname === '/soft.phtml'))
+        id = u.searchParams.get('id');
+      if (!id || !/^\d{3,12}$/.test(id)) return null;
+      return {id, url:`https://www.getchu.com/soft_sampleimage.phtml?id=${id}`};
+    } catch (_) { return null; }
+  };
+  window.__hibGetchuMatch = value => !!normalize(value);
+  const valid = (data,id) => {
+    if (!data || data.ok !== true || data.itemId !== id || !Array.isArray(data.galleryUrls) ||
+        data.galleryUrls.length < 1 || data.galleryUrls.length > 200 ||
+        data.mainUrl !== data.galleryUrls[0]) return false;
+    const unique = new Set(data.galleryUrls);
+    // HIB378_GETCHU_NO_SAMPLES: a product with no numbered csampleN images
+    // (only the package cover) falls back to that cover as its one gallery
+    // entry - see hib_img_background.js. Accept that shape here too, or a
+    // real cache hit for such a product is rejected by this validator and
+    // re-scanned forever.
+    const samplePattern = new RegExp('^/brandnew/' + id + '/c' + id + 'sample[0-9]+\\.(?:jpe?g|png|webp)$', 'i');
+    const packagePattern = new RegExp('^/brandnew/' + id + '/rc' + id + 'package\\.(?:jpe?g|png|webp)$', 'i');
+    return unique.size === data.galleryUrls.length && data.galleryUrls.every(value => {
+      try {
+        const u = new URL(value);
+        return u.protocol === 'https:' && hostMatches(u.hostname.toLowerCase()) &&
+          (samplePattern.test(u.pathname) || packagePattern.test(u.pathname));
+      } catch (_) { return false; }
+    });
+  };
+  const session = new Map();
+  const cacheKey = id => 'getchu:' + id;
+  const read = id => {
+    const data=session.get(id);
+    return valid(data,id) ? data : null;
+  };
+  async function cached(id) {
+    if (read(id)) return read(id);
+    try {
+      // Session cache is optional. A missing reply must never block the real
+      // Getchu resolver (tab ownership, scanning, and cleanup).
+      const lookup=browser.runtime.sendMessage({type:'hib292-media-get',key:cacheKey(id)});
+      const data=await Promise.race([
+        lookup,
+        new Promise(resolve=>setTimeout(()=>resolve(null),1000))
+      ]);
+      if (valid(data,id)) {session.set(id,data);mark(id,data);return data;}
+      if (data === null) console.info('[HIB Getchu] cache miss/timeout; opening resolver',id);
+    } catch (_) {}
+    return null;
+  }
+  const anchors = id => [...document.querySelectorAll('a[href]')].filter(a=>normalize(a.href)?.id === id);
+  /* HIB394_ONE_IMAGE_SPINNER: was its own bespoke 13px spinner/keyframes,
+   * same issue as the ImageTwist one fixed alongside this - render with the
+   * shared ".hib-v208-spinner" class (installStyle(), near the top of this
+   * file) so every image resolver looks identical; keep the dataset marker
+   * only so this function's own find/remove logic stays self-contained. */
+  const css = document.createElement('style');
+  css.textContent = `
+    a[data-hib-v283-getchu-ready="1"] {outline:2px dashed #f66 !important;outline-offset:2px !important}
+  `;
+  (document.head || document.documentElement).appendChild(css);
+  function mark(id,data) {
+    for (const a of anchors(id)) {
+      a.dataset.hibV283GetchuReady = '1';
+      a.dataset.hibGallery = JSON.stringify(data.galleryUrls);
+      a.dataset.hibGalleryCount = String(data.galleryUrls.length);
+      a.dataset.hibV283GetchuId = id;
+      const spinner = a.nextElementSibling;
+      if (spinner?.classList.contains('hib-v208-spinner') && spinner.dataset.hibV283GetchuSpinner) spinner.remove();
+    }
+  }
+  function spin(id,on) {
+    for (const a of anchors(id)) {
+      if (a.dataset.hibV283GetchuReady === '1') continue;
+      const prior = a.nextElementSibling;
+      const isOurs = prior?.classList.contains('hib-v208-spinner') && prior.dataset.hibV283GetchuSpinner;
+      if (!on) { if (isOurs) prior.remove(); continue; }
+      if (!isOurs) {
+        const sp = document.createElement('span');
+        sp.className = 'hib-v208-spinner';
+        sp.dataset.hibV283GetchuSpinner = '1';
+        sp.setAttribute('aria-label','Getchu gallery scanning');
+        sp.title = 'Host Imagus Bridge is loading preview images';
+        a.after(sp);
+      }
+    }
+  }
+  function resolve(target) {
+    const existingGallery = read(target.id);
+    if (existingGallery) { mark(target.id,existingGallery); return Promise.resolve(existingGallery); }
+    if (inflight.has(target.id)) return inflight.get(target.id);
+    if (Date.now() < (failedUntil.get(target.id) || 0)) return Promise.resolve(null);
+    spin(target.id,true);
+    const task = cached(target.id).then(hit=>hit ||
+      browser.runtime.sendMessage({type:'hib-v283-resolve-getchu',pageUrl:target.url}))
+      .then(result => {
+        if (!valid(result,target.id)) {
+          console.warn('[HIB Getchu] scan failed',target.id,result?.error || 'invalid result');
+          failedUntil.set(target.id,Date.now()+15000);
+          return null;
+        }
+        session.set(target.id,result);
+        void browser.runtime.sendMessage({type:'hib292-media-put',key:cacheKey(target.id),value:result}).catch(()=>{});
+        mark(target.id,result);
+        console.info('[HIB Getchu] READY',target.id,result.galleryUrls.length);
+        return result;
+      })
+      .catch(error=>{failedUntil.set(target.id,Date.now()+15000);console.warn('[HIB Getchu]',String(error));return null})
+      .finally(()=>{inflight.delete(target.id);spin(target.id,false)});
+    inflight.set(target.id,task);
+    return task;
+  }
+  function open(anchor,result) {
+    if (!result) return;
+    const renderer = window.__HIB_SHARED_IMAGE_VIEWER__;
+    if (!renderer?.open) {console.warn('[HIB Getchu] gallery viewer unavailable');return;}
+    // HIB372_GETCHU_VIDEO: use whatever the resolver actually found on the
+    // page (any product), not a hardcoded single test item.
+    const video=result.video
+     ? {url:result.video}
+     : null;
+    renderer.open({
+     mode:'gallery',
+     urls:result.galleryUrls,
+     index:0,
+     anchor,
+     video
+    });
+  }
+  document.addEventListener('pointerover',event=>{
+    const a = event.target instanceof Element ? event.target.closest('a[href]') : null;
+    if (!a) return;
+    const target = normalize(a.href);
+    if (!target || (event.relatedTarget instanceof Node && a.contains(event.relatedTarget))) return;
+    void resolve(target);
+  },true);
+  // Capture at window level: do not let generic image-gallery fallback intercept
+  // the Getchu product URL as if it were a single image wrapper.
+  window.addEventListener('contextmenu', event => {
+    if (event.shiftKey) return;
+    const a = event.target instanceof Element ? event.target.closest('a[href]') : null;
+    const target = a && normalize(a.href);
+    if (!target) return;
+    event.preventDefault();event.stopImmediatePropagation();
+    void resolve(target).then(result=>open(a,result));
+  },true);
+  function rehydrate(root=document) {
+    const ids = new Set();
+    for (const a of root.querySelectorAll('a[href*="getchu.com/"]')) {
+      const target = normalize(a.href);
+      if (target) ids.add(target.id);
+    }
+    for (const id of ids) {
+      const data=read(id);
+      if (data) mark(id,data);
+      else void cached(id);
+    }
+  }
+  rehydrate();
+  let timer = null;
+  new MutationObserver(()=>{
+    clearTimeout(timer);timer=setTimeout(()=>rehydrate(),250);
+  }).observe(document.documentElement,{childList:true,subtree:true});
+})();

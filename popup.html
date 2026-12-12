@@ -186,6 +186,7 @@
       <img src="icons/badge-128.png" alt="">
       <!-- RC136 / TEMPORARY TEST CONTROL: remove on toolbar redesign. -->
       <button id="hibRc136ResetSite" class="hib-rc136-reset" disabled title="Clear detection results for this site only">Reset site status</button>
+      <button id="hibRc207ClearTestData" type="button" class="hib-rc136-reset" title="Clear only saved HIB verification and landing results for this host; preserve login and settings">Clear Site Test Data</button>
       <!-- RC139 / TEMPORARY TEST CONTROLS: remove with planned toolbar redesign. -->
       <label for="hibRc139HoverDelay" style="font-size:11px">Video hover: <output id="hibRc139HoverLabel">2</output>s</label>
       <input id="hibRc139HoverDelay" type="range" min="1" max="10" value="2" step="1" style="width:126px" title="Video discovery hover delay (seconds)">
@@ -210,7 +211,20 @@
     <div class="state" id="hibV210MediaSettings">
       <strong>Media Display Size</strong>
       <div class="note">Gallery is controlled by HIB. Video uses Imagus Reborn's player, so its preferred size is saved here but not forced onto another extension.</div>
-      <label for="hibV210GallerySize" style="display:block;margin-top:10px">Native gallery</label>
+      
+<label for="hibGalleryImageEnhancement"
+       style="display:block;margin-top:10px">
+  Image Enhancement
+</label>
+<select id="hibGalleryImageEnhancement"
+        style="width:100%;margin-top:5px"
+        title="Improve perceived image clarity in HIB galleries">
+  <option value="off">Off</option>
+  <option value="low">Low</option>
+  <option value="medium">Medium (Recommended)</option>
+  <option value="high">High</option>
+</select>
+<label for="hibV210GallerySize" style="display:block;margin-top:10px">Native gallery</label>
       <select id="hibV210GallerySize" style="width:100%;margin-top:5px"></select>
       <div id="hibV210GalleryCustom" style="display:none;margin-top:8px">
         <label>Width <input id="hibV210GalleryWidth" type="number" min="160" max="7680" value="960" style="width:72px"></label>

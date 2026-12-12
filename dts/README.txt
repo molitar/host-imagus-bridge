@@ -1,0 +1,1 @@
+DTS (Coherent Acoustics core) decoder: npm package @audio/decode-dts 1.0.0 (https://github.com/audiojs/decode, directory packages/decode-dts), which is libdca (GPL-2.0-or-later) compiled to WebAssembly. See LICENSE.libdca and LICENSE.audiojs in this folder. libdca source: https://code.videolan.org/videolan/libdca

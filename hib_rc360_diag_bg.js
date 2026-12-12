@@ -5,6 +5,32 @@
  *   - an image link is hovered / right-clicked for resolving (RC386_IMG_TRIGGER) for a different address.
  * Everything else (video open / player steps, image resolve start / retry / stall / result, gallery open) is appended to the current card's trace, up to 300 events.
  * Producers: the video hover script and the image sections send { type:'hib-rc360-log', event:'RC386_...' }; background code calls rc386Push directly. */
+/* RC386_PER_TAB_FOCUSED_TRACE_V1:
+ * Keep sender-attributed card events separate for each browser tab.
+ * Background events without a known tab retain their legacy trace. */
+const rc386TabFocused=new Map();
+const rc386TabCardKeys=new Map();
+
+function rc386PushForTab(tabId,event,detail){
+ try{
+  if(!Number.isInteger(tabId)||tabId<0)return;
+  const d=detail&&typeof detail==='object'?detail:{};
+  const key=String(d.key||d.url||'');
+  const starts=(event==='RC386_TAG_SHOWN'&&d.symbol==null)||
+   event==='RC386_IMG_TRIGGER';
+
+  let trace=rc386TabFocused.get(tabId)||[];
+
+  if(starts&&key&&key!==rc386TabCardKeys.get(tabId)){
+   trace=[];
+   rc386TabCardKeys.set(tabId,key);
+  }
+
+  trace.push({e:event,d:detail,t:Date.now()});
+  if(trace.length>300)trace.splice(0,trace.length-300);
+  rc386TabFocused.set(tabId,trace);
+ }catch(_){}
+}
 globalThis.rc386Trace=globalThis.rc386Trace||[];
 globalThis.rc386CardKey='';
 globalThis.rc386Push=function(event,detail){
@@ -282,13 +308,24 @@ browser.runtime.onMessage.addListener((m,s)=>{
   const a=rc375Network.get(m.tabId);return Promise.resolve({ok:true,observed:!!a,total:a?.total||0,counts:a?.counts||{},samples:a?.samples||[],note:'passive observations only; URLs and tokens not recorded'});
  }
  if(m.type==='hib-rc360-log'){
-  if(typeof m.event==='string'&&m.event.startsWith('RC386_'))globalThis.rc386Push(m.event,m.detail);
+  if(typeof m.event==='string'&&m.event.startsWith('RC386_')){
+    if(Number.isInteger(tab)&&tab>=0){
+     rc386PushForTab(tab,m.event,m.detail);
+    }else{
+     globalThis.rc386Push(m.event,m.detail);
+    }
+   }
   if(Number.isInteger(tab)){
    if(m.event==='RC385H_OBSERVER_STATE'){
     const state=rc385hObserverStates.get(tab)||{};
     state[String(frame)]={frameId:frame,seenAt:Date.now(),...m.detail};
     rc385hObserverStates.set(tab,state);
-   }else if(!String(m.event||'').startsWith('RC386_IMG_'))log(tab,frame,String(m.event||'event'),m.detail||{});   /* image trace events live only in the one-card trace (rc386Push) */
+   }else {
+     /* RC386_IMG_EVENTS_IN_TAB_TIMELINE:
+      * Retain video, image, and gallery events in the same per-tab ring.
+      * The existing focused one-card trace remains available. */
+     log(tab,frame,String(m.event||'event'),m.detail||{});
+    }
   }
   return Promise.resolve({ok:true});
  }
@@ -312,8 +349,8 @@ browser.runtime.onMessage.addListener((m,s)=>{
   if(!Number.isInteger(tid)||String(s.url||'').startsWith('moz-extension:'))return Promise.resolve({ok:false});
   return browser.tabs.sendMessage(tid,{type:'hib-rc387-open-window'},{frameId:0}).then(r=>({ok:true,opened:r===true}),()=>({ok:false}));
  }
- if(m.type==='hib-rc360-get')return Promise.resolve({ok:true,trace386:globalThis.rc386Trace||[],records:rc360Tabs.get(m.tabId)||[],observerStates:Object.values(rc385hObserverStates.get(m.tabId)||{})});
- if(m.type==='hib-rc360-clear'){rc360Tabs.delete(m.tabId);rc385hObserverStates.delete(m.tabId);rc362Segments.delete(m.tabId);return Promise.resolve({ok:true});}
+ if(m.type==='hib-rc360-get')return Promise.resolve({ok:true,trace386:rc386TabFocused.get(m.tabId)||[],records:rc360Tabs.get(m.tabId)||[],observerStates:Object.values(rc385hObserverStates.get(m.tabId)||{})});
+ if(m.type==='hib-rc360-clear'){rc360Tabs.delete(m.tabId);rc386TabFocused.delete(m.tabId);rc386TabCardKeys.delete(m.tabId);rc385hObserverStates.delete(m.tabId);rc362Segments.delete(m.tabId);return Promise.resolve({ok:true});}
  // RC378: Explicit per-source test-cache reset. Only the HIB player origin may request it.
  if(m.type==='hib-rc378-clear-source-cache'){
   if(!Number.isInteger(m.tabId)||!s.url?.startsWith(browser.runtime.getURL('hib_rc363_player.html')))
@@ -644,3 +681,28 @@ setInterval(()=>{const now=Date.now();for(const [id,r] of rc375Requests)if(now-r
  * (RC417 had switched it on by default; an existing stored value, on or off, is left as the user has it.) A missing value is written as false so
  * the Tools page and the stored settings agree. */
 browser.storage.local.get('hibRC360CaptureEnabled').then(d=>{if(d.hibRC360CaptureEnabled===undefined)return browser.storage.local.set({hibRC360CaptureEnabled:false});}).catch(()=>{});
+
+/* HIB 3.1.61 TEST: NET_PLAYLIST. The playlist / manifest / subtitle files a tab asks for, shown in the tab diagnostics (path only: no query string, no token). Generic: by file type, no
+ * site names. Only while the "capture streams" switch is on; at most 60 per tab; one line per path. Segments and media files are NOT listed (RC375 counts those). */
+(()=>{
+ let enabled=false;
+ browser.storage.local.get('hibRC360CaptureEnabled').then(d=>{enabled=d.hibRC360CaptureEnabled===true;}).catch(()=>{});
+ browser.storage.onChanged.addListener((c,a)=>{if(a==='local'&&c.hibRC360CaptureEnabled)enabled=c.hibRC360CaptureEnabled.newValue===true;});
+ const seen=new Map();
+ try{
+  browser.webRequest.onBeforeRequest.addListener(d=>{
+   try{
+    if(!enabled||!Number.isInteger(d.tabId)||d.tabId<0)return;
+    const u=new URL(d.url);
+    const m=/[.](m3u8|mpd|vtt|srt|ass|ssa)$/i.exec(u.pathname);
+    if(!m)return;
+    const path=u.pathname.replace(/\/[A-Za-z0-9_-]{24,}/g,'/<id>');
+    const key=d.tabId+'|'+u.hostname+path;
+    let s=seen.get(d.tabId);if(!s){s=new Set();seen.set(d.tabId,s);}
+    if(s.has(key)||s.size>=60)return;s.add(key);
+    log(d.tabId,d.frameId,'NET_PLAYLIST',{kind:m[1].toLowerCase(),host:u.hostname,path:path.slice(-110),query:u.search?u.search.length:0,type:d.type});
+   }catch(_){}
+  },{urls:['<all_urls>']});
+  browser.tabs.onRemoved.addListener(id=>seen.delete(id));
+ }catch(_){}
+})();

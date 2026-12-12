@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Host Imagus Bridge",
-  "version": "3.1.0",
+  "version": "3.1.394",
   "description": "Opens full-size pictures and plays videos from the sites you choose, through Imagus Reborn and the HIB player and gallery.",
   "permissions": [
     "<all_urls>",
@@ -10,24 +10,34 @@
     "bookmarks",
     "cookies",
     "downloads",
+    "history",
     "storage",
     "tabs",
     "webNavigation",
     "webRequest",
     "webRequestBlocking",
-    "unlimitedStorage"
+    "unlimitedStorage",
+    "clipboardWrite"
+  ],
+  "optional_permissions": [
+    "nativeMessaging"
   ],
   "background": {
     "scripts": [
       "hib_rc150_registry.js",
       "activation_background.js",
+      "hib_site_injection.js",
+      "hib_hevc_sniff_bg.js",
       "hib_debug.js",
       "background.js",
       "hib_rc369_cache.js",
       "hib_rc306_tab_cache.js",
       "hib_rc360_diag_bg.js",
       "hib_download_bg.js",
-      "hib_img_background.js"
+      "hib_companion_bg.js",
+      "hib_img_background.js",
+      "hib_bg_trace.js",
+      "hib_auto_backup.js"
     ],
     "persistent": true
   },
@@ -73,64 +83,18 @@
     "subtitles-octopus-worker.js",
     "subtitles-octopus-worker.wasm",
     "hib_rc363_player.html",
-    "hib_rc363_player.js"
+    "hib_rc363_player.js",
+    "hevc_dv.js",
+    "hevc_soft.js",
+    "hevc_soft_worker.js",
+    "hevc_rc349_decoder.js",
+    "hevc_rc349_decoder.wasm",
+    "hevc_audio.js",
+    "eac3/decode-eac3.js",
+    "eac3/src/eac3.wasm.js",
+    "dts/decode-dts.js",
+    "dts/src/dts.wasm.js",
+    "hevc_companion.js"
   ],
-  "content_scripts": [
-    {
-      "matches": [
-        "<all_urls>"
-      ],
-      "run_at": "document_start",
-      "all_frames": true,
-      "js": [
-        "hib_rc360_mse_observer.js",
-        "hib_rc398_quality.js"
-      ]
-    },
-    {
-      "matches": [
-        "<all_urls>"
-      ],
-      "run_at": "document_start",
-      "all_frames": false,
-      "js": [
-        "activation_probe.js",
-        "card_detector.js",
-        "image_detection.js",
-        "preview_freeze.js",
-        "hover_video_player.js",
-        "unified_player.js"
-      ]
-    },
-    {
-      "matches": [
-        "<all_urls>"
-      ],
-      "run_at": "document_start",
-      "all_frames": false,
-      "js": [
-        "card_still_popup.js"
-      ]
-    },
-    {
-      "matches": [
-        "<all_urls>"
-      ],
-      "run_at": "document_idle",
-      "all_frames": true,
-      "js": [
-        "hib_rc411_capture_ui.js"
-      ]
-    },
-    {
-      "matches": [
-        "*://*.reddit.com/*"
-      ],
-      "run_at": "document_idle",
-      "all_frames": false,
-      "js": [
-        "hib_reddit_video.js"
-      ]
-    }
-  ]
+  "content_scripts": []
 }

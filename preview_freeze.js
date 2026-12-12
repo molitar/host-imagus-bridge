@@ -157,6 +157,7 @@
   blocked.add(card);
   const hasStill=!!card.querySelector('img');
   for(const video of videos){
+   if(video.controls||video===card)continue;   // 3.1.65: the page's real player is not a preview
    const isHoverPreview=preview||video.autoplay||video.loop||
     video.hasAttribute('autoplay')||video.hasAttribute('loop');
    freezeVideo(video,hasStill&&isHoverPreview);
@@ -261,7 +262,11 @@
  window.addEventListener('play',e=>{
   const video=e.target;
   if(!(video instanceof HTMLVideoElement))return;
+  /* HIB 3.1.65: a video with its own controls, or a card that IS the video, is the page's real player (the user pressed play), not a hover preview: it must never be paused here. Since 3.1.47 a plain video
+   * player on a page is also a card, and this guard froze it the moment it started (demo page: the video would not play with HIB enabled). */
+  if(video.controls)return;
   const card=cardFor(video,0,0);
+  if(card&&card===video)return;
   if(card&&!hasImageLink(card)){
    blocked.add(card);
    freezeVideo(video,!!card.querySelector('img'));
@@ -271,6 +276,70 @@
  // RC448: the 'blur' reset was removed. Capture-phase 'blur' also fires for every element that loses focus and for the focus flicker when HIB's scan window opens, which
  // switched the thumbnail guard off right after the hover scan started; the pointer position (pointermove/pointerover) decides when a card is left.
  window.addEventListener('pagehide',()=>{hoverCard(null);earlyObserver.disconnect();},true);
+
+ /* 3.1.132 PAGE TIMER FREEZE (generic). A rotating carousel / slider that is driven by the page's own timers swaps its cards every few seconds, so the card under the pointer is replaced before the
+  * hover time (or a card pick) is finished. While a hover is waiting for its time, or the Site Card Settings picker is open, the page's NEW repeating work (setTimeout / setInterval of one second or more)
+  * is held back instead of started; when the hover time is over / the picker is closed (or after 12 s at the latest) it is started again with its original delay. Rotation driven by a timer that is created
+  * again after each slide (the usual way) stops after at most one more slide. Nothing is cancelled, nothing is lost: clearTimeout / clearInterval on a held timer work. Switch: window.__HIB_TIMER_FREEZE__.set(true/false). */
+ try{
+  const w=window.wrappedJSObject;
+  if(w&&!window.__HIB_TIMER_FREEZE__){
+   const oST=w.setTimeout,oSI=w.setInterval,oCT=w.clearTimeout,oCI=w.clearInterval;
+   let on=false,seq=0,safety=null;const held=new Map(),real=new Map();
+   const mk=(kind,orig)=>exportFunction(function(fn,ms,...args){
+    if(on&&typeof fn==='function'&&(Number(ms)||0)>=1000){const id=-(++seq)-1000000;held.set(id,{kind,fn,ms,args});return id;}
+    return orig.call(w,fn,ms,...args);
+   },w);
+   const clr=orig=>exportFunction(function(id){
+    if(held.has(id)){held.delete(id);return;}
+    if(real.has(id)){const r=real.get(id);real.delete(id);return orig.call(w,r);}
+    return orig.call(w,id);
+   },w);
+   const flush=()=>{const items=[...held.entries()];held.clear();for(const [id,it] of items){try{const rid=(it.kind==='t'?oST:oSI).call(w,it.fn,it.ms,...it.args);real.set(id,rid);}catch(_){}}};
+   w.setTimeout=mk('t',oST);w.setInterval=mk('i',oSI);w.clearTimeout=clr(oCT);w.clearInterval=clr(oCI);
+   /* 3.1.136: a real click / key / wheel releases the freeze at once, BEFORE the page's own click handler runs (a click handler that uses a 1 s+ timer, e.g. a debounce or a router, must not be held back: it made the first clicks on a card do nothing) */
+   for(const ev of ['pointerdown','mousedown','touchstart','keydown','wheel'])window.addEventListener(ev,e=>{if(e.isTrusted&&window.__HIB_TIMER_FREEZE__&&window.__HIB_TIMER_FREEZE__.on&&!document.querySelector('#hib-rc184-picker'))window.__HIB_TIMER_FREEZE__.set(false);},true);
+   window.__HIB_TIMER_FREEZE__={
+    set(v,hold){v=!!v;if(v===on&&!(v&&hold))return;on=v;clearTimeout(safety);if(v&&!hold){safety=setTimeout(()=>window.__HIB_TIMER_FREEZE__.set(false),12000);}else flush();},
+    get on(){return on;},
+    held(){return held.size;}
+   };
+  }
+ }catch(_){}
+
+ /* 3.1.130 CAROUSEL HEIGHT LOCK (generic; only on a site HIB is enabled for, like the rest of this file).
+  * A rotating hero / spotlight / slider whose slides have DIFFERENT heights makes the whole page grow and shrink every few seconds, so the page bounces up and down (animeidhentai: 480 <-> 536 px,
+  * the document 4258 <-> 4314 px) while a scan window opens or a video plays. A big, wide block (150-900 px high, at least half the window wide) that changes height three or more times by itself (between at least two different heights)
+  * (no window resize) within a minute is given a minimum height equal to the tallest size it has shown, so the page stops moving. The rotation itself is not touched. A window resize
+  * removes every lock and starts the watching again. */
+ try{
+  const sizes=new WeakMap(),locked=new Set();
+  let lastResize=0,watched=new Set();
+  const ro=new ResizeObserver(list=>{
+   if(Date.now()-lastResize<1500)return;
+   for(const e of list){
+    const el=e.target,box=e.borderBoxSize&&e.borderBoxSize[0],h=Math.round(box?box.blockSize:el.getBoundingClientRect().height);
+    if(h<150||h>900||locked.has(el))continue;
+    let s=sizes.get(el);if(!s){s={set:new Set(),n:0,first:Date.now(),max:0,last:undefined};sizes.set(el,s);}
+    if(Date.now()-s.first>60000){s.set.clear();s.n=0;s.first=Date.now();s.max=0;}
+    if(s.last!==undefined&&h!==s.last)s.n++;s.last=h;s.set.add(h);
+    s.max=Math.max(s.max,h);
+    if(s.n>=2&&s.set.size>=2){const mn=Math.min(...s.set);if(s.max-mn<=s.max*0.35){el.dataset.hibHeightLock=el.style.minHeight||'';el.style.minHeight=s.max+'px';locked.add(el);}}
+   }
+  });
+  const pick=()=>{
+   for(const el of document.querySelectorAll('section,header,div,aside,article')){
+    if(watched.has(el)||watched.size>=250)continue;
+    const r=el.getBoundingClientRect();
+    if(r.width<innerWidth*0.5||r.height<150||r.height>900)continue;
+    if(el.closest('#hib-rc184-picker,#hib-rc163-overlay-layer,[id^="hib-"]'))continue;
+    watched.add(el);ro.observe(el);
+   }
+  };
+  addEventListener('resize',()=>{lastResize=Date.now();for(const el of locked){el.style.minHeight=el.dataset.hibHeightLock||'';delete el.dataset.hibHeightLock;}locked.clear();watched=new Set();ro.disconnect();setTimeout(pick,1600);});
+  let rounds=0;const timer=setInterval(()=>{pick();if(++rounds>=12)clearInterval(timer);},5000);
+  setTimeout(pick,1500);
+ }catch(_){}
 })();
 
 /* ===== END SECTION 5 — HOVER VIDEO PREVIEW GUARDS (EXISTING; NOT HOVER-TO-OPEN) ===== */

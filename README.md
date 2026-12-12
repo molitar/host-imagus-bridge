@@ -28,6 +28,17 @@ Three add-ons built to work together, for a better way to browse in Firefox:
 | **[Update Scanner Reborn](https://addons.mozilla.org/firefox/addon/update-scanner-reborn/)** | Watches the pages you choose and tells you when they change. It can hide, ignore or block the parts of a page you do not want (adverts, tickers, pop-ups). |
 | **Host Imagus Bridge (HIB)** | Opens full-size pictures and plays videos on the sites you add. Its own player plays MP4, HLS and DASH video that Firefox's built-in player cannot play on its own, with styled subtitles, resume and keyboard control. |
 
+## What's new in 3.1.394 (pre-release)
+
+Details in the [CHANGELOG](CHANGELOG.md), step by step in the [Tutorial for pictures, the gallery and the player](https://github.com/molitar/host-imagus-bridge/wiki/Tutorial-Pictures-Gallery-and-Player):
+
+* **Plays almost any file:** HEVC / H.265 in MP4, MOV and MKV (graphics card when it can, HIB's own decoder otherwise), Dolby Vision, and sound in AC-3, E-AC-3, DTS and PCM.
+* **Plain videos on any page** open in the HIB player with a right-click.
+* **Resolution switching keeps your place,** and your preferred quality is applied.
+* **Audio level slider:** turn a too-loud site down below 1% volume, or boost a quiet one to 400%.
+* **Faster scans** that close pop-ups, more kinds of cards, and saved card types that survive a site's highlight styling.
+* **Imagus Reborn sieves** can be imported, a new picture viewer, and automatic daily settings backups.
+* **Optional [FFmpeg Companion](https://github.com/molitar/host-imagus-bridge/wiki/FFmpeg-Companion)** (separate download): plays what nothing else can and saves downloads as one .mkv file.
 ## What's new in 3.1.0
 
 A better gallery and a better player (details in the [CHANGELOG](CHANGELOG.md), step by step in the [Tutorial for pictures, the gallery and the player](https://github.com/molitar/host-imagus-bridge/wiki/Tutorial-Pictures-Gallery-and-Player)):
@@ -139,6 +150,9 @@ Installs **over 3.0.x and 2.1.5** (same add-on): your settings are kept. Firefox
 | `downloads` | Save the files *you* ask for: the report file, a settings backup, a diagnostic capture. Nothing is downloaded from the sites you visit. |
 | `cookies` | Read a protected video's own cookie so the player can fetch its key; clear oversized link-shortener cookies. Never stored or sent. |
 | `alarms`, `activeTab` | A timer that clears the in-memory video cache; toolbar actions. |
+| `history` | Empty HIB's own caches when you clear your browsing history. Your history is not read. |
+| `clipboardWrite` | The Capture Diagnostics buttons copy their report for you to paste. |
+| `nativeMessaging` (optional) | Only asked for if you switch on the optional FFmpeg Companion; given back when you switch it off. |
 
 Data collection: **none**.
 

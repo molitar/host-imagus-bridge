@@ -29,7 +29,8 @@ browser.runtime.onMessage.addListener(m=>{
     browser.downloads.onChanged.addListener(l);
     browser.downloads.search({id}).then(r=>{if(r[0]&&r[0].state!=='in_progress'){browser.downloads.onChanged.removeListener(l);res();}}).catch(()=>{});
    });
-   return {ok:true,id};
+   let filename='';try{const it=(await browser.downloads.search({id}))[0];filename=(it&&it.state==='complete'&&it.filename)||'';}catch(_){}   // 3.1.387: the FFmpeg companion joins the saved pieces into one .mkv
+   return {ok:true,id,filename};
   }catch(e){return {ok:false,error:String(e&&e.message||e)};}
  })();
 });

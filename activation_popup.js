@@ -11,7 +11,7 @@
   try{const u=new URL(tab?.url||'');return /^https?:$/.test(u.protocol)?norm(u.hostname):null;}catch{return null;}
  })();
  const config={delay:'hibHoverVideoDelaySeconds'};
- const AUDIO_KEY='hibTestVideoPlaybackDefaults'; // read by the player: {volume 0..1, muted}
+ const AUDIO_KEY='hibTestVideoPlaybackDefaults'; // read by the player: {volume 0..1, muted, boost 1..4}
  $('version').textContent='Host Imagus Bridge v'+browser.runtime.getManifest().version;
  $('host').textContent=host||'Not a website';
  const say=m=>{$('status').textContent=m;};
@@ -49,28 +49,30 @@
   await browser.runtime.sendMessage({type:'hib-rc154-set-site',host:h,value:false});
   await browser.runtime.sendMessage({type:'hib-rc153-set-test',host:h,value:false});
  }
+ /* 3.1.140: a change of the site's image / video setting only reaches the page after a reload, so the page is reloaded for the user */
+ async function reloadPage(){try{if(host&&tab?.id!=null&&/^https?:/i.test(tab.url||''))await browser.tabs.reload(tab.id);}catch(_){}}
  async function sync(){
   if(!host)return;
   const r=await readSite(host);state=r.state;imageOn=r.image;
   const video=state.permanentVideo||state.override;
   $('imageSiteText').textContent=imageOn?'Remove Image Site':'Add Image Site';
-  $('videoSiteText').textContent=state.permanentVideo?'Remove Video Site':state.override?'Stop Video Scan':'Scan Site for Videos';
+  $('videoSiteText').textContent=video?'Remove Video Site':'Add Video Site';
   const on=imageOn||video;
   $('siteToggle').checked=on;
   $('siteText').textContent=on?'HIB is enabled on this site.':'HIB is disabled on this site.';
  }
  $('siteToggle').onchange=async()=>{
   if(!host)return;
-  if($('siteToggle').checked){await setImage(host,true);say('HIB enabled for '+host+' (images). Use Scan Site for Videos for video; it is registered only after a verified playback.');}
-  else{await setImage(host,false);await setVideo(host,false);say('HIB disabled for '+host+'.');}
-  await sync();
+  if($('siteToggle').checked){await setImage(host,true);await setVideo(host,true);say('HIB enabled for '+host+' (images and video). The page was reloaded. The video site is registered after a verified playback.');}
+  else{await setImage(host,false);await setVideo(host,false);say('HIB disabled for '+host+'. The page was reloaded.');}
+  await sync();await reloadPage();
  };
- $('imageSite').onclick=async()=>{if(!host)return;await setImage(host,!imageOn);await sync();say('Image registration updated; learned card rules preserved.');};
+ $('imageSite').onclick=async()=>{if(!host)return;await setImage(host,!imageOn);await sync();say('Image site '+(imageOn?'added':'removed')+'; learned card rules preserved. The page was reloaded.');await reloadPage();};
  $('videoSite').onclick=async()=>{
   if(!host)return;
-  if(state?.permanentVideo){await browser.runtime.sendMessage({type:'hib-rc154-set-site',host,value:false});say('Video site registration removed. Learned rules preserved.');}
-  else{await browser.runtime.sendMessage({type:'hib-rc153-set-test',host,value:!state?.override});say(state?.override?'Video scan stopped.':'Video scanning enabled. The site is NOT registered until playback is verified.');}
-  await sync();
+  if(state?.permanentVideo||state?.override){await setVideo(host,false);say('Video site removed. Learned rules preserved. The page was reloaded.');}
+  else{await setVideo(host,true);say('Video site added. The site is registered after a verified playback. The page was reloaded.');}
+  await sync();await reloadPage();
  };
 
  /* ---------- playback + hover delay ---------- */
@@ -78,9 +80,11 @@
  const audio=prefs[AUDIO_KEY]&&typeof prefs[AUDIO_KEY]==='object'?prefs[AUDIO_KEY]:{};
  const number=(v,min,max,def)=>Number.isFinite(+v)&&v!==undefined&&v!==null&&+v>=min&&+v<=max?+v:def;
  const delayText=n=>n+(n===1?' second':' seconds');
- $('hoverDelay').value=number(prefs[config.delay],1,10,2);$('delayValue').textContent=delayText(+$('hoverDelay').value);
+ $('hoverDelay').value=number(prefs[config.delay],1,10,3);$('delayValue').textContent=delayText(+$('hoverDelay').value);
  const vol=Number.isFinite(+audio.volume)&&audio.volume!==null?Math.round(Math.min(1,Math.max(0,+audio.volume))*100):100;$('volume').value=vol;$('volumePct').value=vol;
  $('startMuted').checked=audio.muted===true;
+ const clampBoostPct=v=>Math.min(400,Math.max(100,Math.round(Number(v)||100)));
+ const boostPct=Number.isFinite(+audio.boost)&&audio.boost!==null?clampBoostPct(+audio.boost*100):100;$('boost').value=boostPct;$('boostPct').value=boostPct;
  const store=async(k,v)=>{await browser.storage.local.set({[k]:v});say('Setting saved.');};
  $('hoverDelay').oninput=()=>{$('delayValue').textContent=delayText(+$('hoverDelay').value);};
  $('hoverDelay').onchange=()=>store(config.delay,Number($('hoverDelay').value));
@@ -90,15 +94,32 @@
  // Default volume moves in 1% steps; the slider and the number box stay in step.
  const clampPct=v=>Math.min(100,Math.max(0,Math.round(Number(v)||0)));
  $('volume').oninput=()=>{$('volumePct').value=$('volume').value;};
- const saveAudio=async()=>{await browser.storage.local.set({[AUDIO_KEY]:{volume:clampPct($('volume').value)/100,muted:$('startMuted').checked}});say('Setting saved.');};
+ const saveAudio=async()=>{await browser.storage.local.set({[AUDIO_KEY]:{volume:clampPct($('volume').value)/100,muted:$('startMuted').checked,boost:clampBoostPct($('boost').value)/100}});say('Setting saved.');};
  $('volume').onchange=saveAudio;
  $('volumePct').oninput=()=>{if($('volumePct').value!=='')$('volume').value=clampPct($('volumePct').value);};
  $('volumePct').onchange=()=>{const v=clampPct($('volumePct').value);$('volumePct').value=v;$('volume').value=v;saveAudio();};
+ // Default volume boost (100-400%, beyond what the native volume control can reach): Web Audio gain, applied by the player itself.
+ $('boost').oninput=()=>{$('boostPct').value=$('boost').value;};
+ $('boost').onchange=saveAudio;
+ $('boostPct').oninput=()=>{if($('boostPct').value!=='')$('boost').value=clampBoostPct($('boostPct').value);};
+ $('boostPct').onchange=()=>{const v=clampBoostPct($('boostPct').value);$('boostPct').value=v;$('boost').value=v;saveAudio();};
  $('startMuted').onchange=saveAudio;
+ /* HIB 3.1.93: the badge in the corner of page videos (HIB logo + speaker / video / save arrow) can be switched off here; storage hibFormatBadgesOff (on unless switched off) */
+ {const fb=await browser.storage.local.get('hibFormatBadgesOff');$('fmtBadges').checked=fb.hibFormatBadgesOff!==true;}
+ $('fmtBadges').onchange=async()=>{await browser.storage.local.set({hibFormatBadgesOff:!$('fmtBadges').checked});say('HIB badge '+($('fmtBadges').checked?'on':'off')+'.');};
 
  /* ---------- Tools: its own page (Manage Sites, Report Issue, Save / Restore). Pick Card stays here: it needs the page you are on. ---------- */
  $('toolsBtn').onclick=()=>{location.href='tools.html'+(new URLSearchParams(location.search).get('site')?'?site='+encodeURIComponent(new URLSearchParams(location.search).get('site')):'');};
- $('picker').onclick=async()=>{try{const r=await browser.tabs.sendMessage(tab.id,{type:'hib-rc186-start-picker'});if(!r?.ok)throw Error('Picker did not start');window.close();}catch(e){say('Pick Card failed: '+e);}};
+ $('picker').onclick=async()=>{
+  const on=imageOn||state?.permanentVideo||state?.override;
+  if(!on){say('HIB is not enabled on '+host+' yet — turn on the toggle above, then reload the page before using Pick Card.');return;}
+  try{const r=await browser.tabs.sendMessage(tab.id,{type:'hib-rc186-start-picker'});if(!r?.ok)throw Error('Picker did not start');window.close();}
+  catch(e){
+   const msg=String(e&&e.message||e);
+   if(/Receiving end does not exist/i.test(msg))say('Pick Card failed: HIB is not enabled on this page (no content script loaded). Turn HIB on for '+host+' above, then reload the page and try again.');
+   else say('Pick Card failed: '+e);
+  }
+ };
 
  if(host)await sync();else{$('imageSite').disabled=true;$('videoSite').disabled=true;$('picker').disabled=true;$('siteToggle').disabled=true;$('siteText').textContent='Open a website to use HIB here.';}
 })();

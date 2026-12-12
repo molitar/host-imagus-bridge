@@ -57,6 +57,15 @@ const hib369Cache=(()=>{
  }
  async function list(tab){await ready;if(broken)return [];return [...meta.values()].filter(x=>x.tab===tab&&Date.now()-x.created<=TTL).map(x=>({kind:x.kind,mime:x.mime,frame:x.frame,id:x.id,bytes:x.bytes,sha256:x.sha256,seq:x.seq,created:x.created,archived:true}));}
  async function dropTab(tab){return serial(async()=>{await ready;if(broken)return {ok:true};for(const x of [...meta.values()])if(x.tab===tab)await removeOne(x);return {ok:true};});}
+ // HIB349_CLEAR_ALL: empty the disk-backed store outright, regardless of TTL or held tabs.
+ // The toolbar "Clear HIB video cache" button only ever cleared small in-memory/localStorage
+ // markers; this store is IndexedDB under the extension's own origin, so normal browser
+ // "clear cache"/"clear cookies and site data" controls never touch it either.
+ async function clearAll(){return serial(async()=>{
+  await ready;if(broken)return {ok:true,cachedBytes:0};
+  try{const db=await open();await txn(db,'readwrite',s=>s.clear());}catch(e){return {ok:false,error:String(e)};}
+  const bytes=total;meta.clear();total=0;return {ok:true,cachedBytes:bytes};
+ });}
  const stats=()=>({cachedBytes:total,cachedFragments:meta.size,maxTotalBytes:MAX_TOTAL,maxVideoBytes:MAX_VIDEO,ttlMinutes:30});
- return {put,read,has,list,dropTab,clean:(held=()=>false)=>serial(async()=>{await ready;if(!broken)await clean(held);}),stats};
+ return {put,read,has,list,dropTab,clearAll,clean:(held=()=>false)=>serial(async()=>{await ready;if(!broken)await clean(held);}),stats};
 })();

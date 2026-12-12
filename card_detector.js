@@ -26,9 +26,66 @@
  let postFix=false,inspectMode=false, enabled=false,gate=null,inventory=[],hovered=null,lastSelected=null,events=[],serial=0,refreshTimer=null,observer=null,lastInventorySignature='';
  let pickerRememberedCardLevel=null;
  let learnedRules=[],siteDedupe=null,siteVideoBlock=false,pickerDedupeOriginal=false,pickerVideoOriginal=false,picker=null,pickTarget=null,pickLevel=0,pickMatches=[],pickCandidate=null,pickerShield=null,pickerHoverTarget=null,pickStage=0,pickThumbSelector=null,pickThumbElement=null;
+ /* HIB395_RULE_IGNORES_STYLE_CLASSES: a saved card type is a CSS path copied from the card that was clicked, with every class it had at that moment. Utility-CSS
+  * sites (Tailwind) mark one card - the newest episode, the one playing - with extra colour classes such as border-[#ff315e]/55, so the saved type matched
+  * only the card that carried that mark, and stopped matching the card it was picked on once the mark moved to a newer one. When a saved type is matched,
+  * classes with an arbitrary value ([...]), an opacity suffix (/55) or a variant prefix (hover:, sm:) are left out; those describe looks or state, not which
+  * element is a card. The saved data is not changed. If leaving them out matches nothing, or an unreasonable number of elements, the full path is used. */
+ const hibRelaxedRuleSel=new WeakMap();
+ function hibRelaxSelector(sel){return typeof sel==='string'?sel.replace(/\.(?:\\.|[A-Za-z0-9_\-])+/g,tok=>/\\[\[\/:]/.test(tok)?'':tok):sel;}
+ function hibRuleSel(rule,key){
+  const orig=rule&&rule[key];if(!orig||typeof orig!=='string')return orig;
+  let byKey=hibRelaxedRuleSel.get(rule);if(!byKey){byKey={};hibRelaxedRuleSel.set(rule,byKey);}
+  if(byKey[key]&&byKey[key].from===orig)return byKey[key].sel;
+  const relaxed=hibRelaxSelector(orig);
+  if(relaxed===orig||!relaxed.trim()){byKey[key]={from:orig,sel:orig};return orig;}
+  let n=0;try{n=document.querySelectorAll(relaxed).length;}catch(_){n=-1;}
+  if(n<0||n>300){byKey[key]={from:orig,sel:orig};return orig;}
+  if(n===0)return orig;   /* nothing on the page yet: decide again on a later scan */
+  byKey[key]={from:orig,sel:relaxed};
+  return relaxed;
+ }
+ const hibRuleCardSel=rule=>hibRuleSel(rule,'selector');
+ const hibRuleThumbSel=rule=>hibRuleSel(rule,'thumbnailSelector');
  const hasCardMedia=el=>!!(el.matches('img,video,picture')||el.querySelector('img,video,picture,[style*="background-image"]')||el.matches('[style*="background-image"]'));
  const normalizedTitle=value=>String(value||'').toLowerCase().normalize('NFKC').replace(/[^\p{L}\p{N}]+/gu,' ').trim();
- const cardTitle=el=>titleOf(el)||el.querySelector('a[title]')?.getAttribute('title')||el.querySelector('.title,.video-title,.name,h4,h5')?.textContent?.trim()||el.textContent?.trim().slice(0,140)||'';
+ /* HIB 3.1.57: a <video> card is named by its own title / label, else by its file name. Its text content is the page's "your browser doesn't support embedded videos" fallback message, which used to become the player's title. */
+ const videoCardTitle=el=>{
+  if(!(el instanceof HTMLVideoElement))return '';
+  const own=(el.getAttribute('title')||el.getAttribute('aria-label')||el.getAttribute('alt')||'').trim();
+  if(own)return own;
+  try{const raw=el.currentSrc||el.getAttribute('src')||el.querySelector('source[src]')?.getAttribute('src')||'';if(raw){const base=decodeURIComponent(new URL(raw,document.baseURI).pathname.split('/').pop()||'').replace(/\.[A-Za-z0-9]{2,5}$/,'').replace(/[_]+/g,' ').trim();if(base)return base;}}catch(_){}
+  return document.title||'Video';
+ };
+ /* HIB393_GENERIC_CARD_TITLE: when no selector above matches the real title element,
+  * the final fallback (the whole card's text) concatenates every sibling badge onto
+  * the title - an episode number, a view count, a short one/two-word tag, sometimes
+  * a time stamp with its ":" dropped. None of that is site-specific: any card that
+  * puts its title in an element this selector list doesn't know about hits the same
+  * whole-card fallback (seen on two unrelated sites: "Crimson Girls Chikan Shihai -
+  * EP 1 63,068 Rabbit Gate - 1" and "Futari Ecchi 15,934 - 4 - 4"). Instead of the
+  * raw concatenation, collect each leaf text block separately, drop the ones that
+  * are just a bare/comma-grouped number or an "EP N" badge, and keep the longest
+  * survivor - the real title is reliably the longest single piece of text in a
+  * card; every badge next to it is short. */
+ const genericCardText=el=>{
+  const blocks=[];
+  const walk=node=>{
+   for(const child of node.childNodes){
+    if(child.nodeType===3){const t=child.textContent.trim();if(t)blocks.push(t);}
+    else if(child.nodeType===1){
+     if(/^(SCRIPT|STYLE|NOSCRIPT)$/.test(child.tagName))continue;
+     if(!child.children.length){const t=child.textContent.trim();if(t)blocks.push(t);}
+     else walk(child);
+    }
+   }
+  };
+  try{walk(el);}catch(_){return '';}
+  const real=blocks.filter(t=>!/^[0-9][0-9,.]*$/.test(t)&&!/^(?:ep|episode)\.?\s*[0-9]+$/i.test(t)&&/[\p{L}\p{N}]/u.test(t));
+  return real.sort((a,b)=>b.length-a.length)[0]||'';
+ };
+ const cardTextNoScripts=el=>{try{const c=el.cloneNode(true);c.querySelectorAll('script,style,noscript').forEach(n=>n.remove());return String(c.innerText||c.textContent||'').trim();}catch(_){return '';}};
+ const cardTitle=el=>videoCardTitle(el)||titleOf(el)||el.querySelector('a[title]')?.getAttribute('title')||el.querySelector('.title,.video-title,.name,h4,h5')?.textContent?.trim()||genericCardText(el)||cardTextNoScripts(el).replace(/\s+/g,' ').slice(0,140)||'';
  // RC168: distinguish a navigable URL from a JS-activated video card.
  const isActionCard=el=>!!(el.matches('button,[role=button]')||el.querySelector('button,[role=button]'));
  const cardIsCandidate=el=>hasCardMedia(el)&&!!(urlOf(el)||el.closest('a[href]')?.href||isActionCard(el));
@@ -91,14 +148,80 @@
      }
     }
    }
+   /* 3.1.133 SHOWN SLIDE OF A CAROUSEL. A carousel (spotlight / hero slider) is one component with a LIST prop (items / slides ...) and no address of its own. The item that is being SHOWN is the one
+    * whose title is written in this card's text (checked: exactly one item of the list may match, so a list that shows all its titles is never guessed). Its address fields are then read the same
+    * safe way as above (exactly one distinct address). Only used when the card itself and its parents gave nothing. */
+   if(found.size===0&&startFiber){
+    try{
+     const text=String(el.textContent||'');
+     let f2=startFiber;
+     outer2:for(let d=0;f2&&d<10;d++,f2=f2.return){
+      const p2=f2.memoizedProps;if(!p2||typeof p2!=='object')continue;
+      for(const k of Object.keys(p2)){
+       let v;try{v=p2[k];}catch(_){continue;}
+       if(!Array.isArray(v)||v.length<2||v.length>400)continue;
+       const hits=[];
+       for(let i=0;i<v.length;i++){const it=v[i];if(!it||typeof it!=='object')continue;let tt='';for(const tk of ['title','name','label']){try{if(typeof it[tk]==='string'&&it[tk].trim().length>=3){tt=it[tk].trim();break;}}catch(_){}}if(tt&&text.includes(tt))hits.push(it);}
+       let pick=hits.length===1?hits[0]:null;
+       if(!pick&&hits.length>1){
+        /* 3.1.136: same title twice (episodes of one series): the description's start, else the episode number, must be in the card's text; exactly one item may fit */
+        const byDesc=hits.filter(it=>{try{const d=String(it.description||it.synopsis||'').trim().slice(0,30);return d.length>=20&&text.includes(d);}catch(_){return false;}});
+        if(byDesc.length===1)pick=byDesc[0];
+        else{const byEp=hits.filter(it=>{try{return (typeof it.ep==='number'||typeof it.ep==='string')&&new RegExp('\\bEP\\s*'+String(it.ep).replace(/[^0-9a-z]/gi,'')+'\\b','i').test(text);}catch(_){return false;}});if(byEp.length===1)pick=byEp[0];}
+       }
+       if(pick){scan(pick);if(found.size)break outer2;}
+      }
+     }
+    }catch(_){}
+   }
    return found.size===1?[...found][0]:'';
   }catch(_){return '';}
  }
+ /* HIB395: is the element rendered at all (no display:none on it or an ancestor)? Size is NOT checked: an empty <a> overlay or a
+  * zero-size wrapper is still shown. */
+ function hibShown(n){try{return typeof n.checkVisibility==='function'?n.checkVisibility():n.getClientRects().length>0;}catch(_){return true;}}
  function urlOf(el){const links=el.matches('a[href]')?[el]:[...el.querySelectorAll('a[href]')];// RC428: only links with a real web address count. hentai0's carousel cards start with <a href="javascript:void(0)"> around the thumbnail and keep the
  // real /movie/... link on the title; taking links[0] blindly found the javascript: link, produced no address and the whole card was dropped (no hover).
- const usable=links.filter(a=>{try{return /^https?:$/.test(new URL(a.getAttribute('href'),location.href).protocol);}catch(_){return false;}});
+ let usable=links.filter(a=>{try{return /^https?:$/.test(new URL(a.getAttribute('href'),location.href).protocol);}catch(_){return false;}});
+ /* HIB395_HIDDEN_LINK_SKIP: a link inside a part of the card that is not displayed at all (display:none - e.g. an inactive tab
+  * pane holding another episode's play link) is not what the card shows; it used to win simply by being the only <a href>, so
+  * the hover played the hidden tab's video. When the card itself is shown, its hidden links are ignored (the caller then falls
+  * back to the card's own data-url / player iframe). A card that is itself hidden (an inactive carousel slide) keeps the old rule. */
+ if(hibShown(el))usable=usable.filter(hibShown);
+ const catOnly=usable.length>0&&usable.every(a=>{try{return /^[/](?:genre|genres|tag|tags|category|categories|search)(?:[/]|$)/i.test(new URL(a.getAttribute('href'),location.href).pathname);}catch(_){return false;}});
+ if(catOnly){const rd=reactDestination(el);if(rd)return rd;}   /* 3.1.133: only category chips inside (a hero / spotlight card): the video address is in the page data */
  const prefer=usable.find(a=>a.matches('.hero-tv-title a[href],a.ep-bd-link[href],.data a[href],a.hero-tv-button[href],a[href*="/videos/"],a[href*="/series/"]'))||usable[0];if(!prefer)return links.length?'':reactDestination(el);try{const url=new URL(prefer.getAttribute('href'),location.href);return /^https?:$/.test(url.protocol)?url.href:'';}catch(_){return '';}}
+ /* HIB395_DATA_URL_DESTINATION: a card with no <a href> at all - e.g. a server / source picker made of <button data-url="...">
+  * entries - used to end with no address, and the scan then fell back to the whole page and picked whatever embed link the page
+  * held elsewhere (seen: a hidden other-episode tab's play link, so the wrong episode played). The card's own data-url style
+  * attributes are read instead: the entry the page marks as the current one (.active / aria-selected / aria-pressed /
+  * aria-current) wins; otherwise only exactly one distinct address counts. Generic attribute names only, no site rules. */
+ function dataUrlOf(el){
+  try{
+   const attrs=['data-url','data-href','data-link','data-embed','data-video','data-src'];
+   const nodes=[el,...el.querySelectorAll(attrs.map(a=>'['+a+']').join(','))].filter(n=>n.nodeType===1&&n.tagName!=='IMG'&&n.tagName!=='SCRIPT');
+   const urlFrom=n=>{for(const a of attrs){const v=n.getAttribute(a);if(!v)continue;try{const u=new URL(v,location.href);if(/^https?:$/.test(u.protocol)&&u.href!==location.href&&!/\.(?:jpe?g|png|webp|gif|svg|ico|css|js)(?:[?#]|$)/i.test(u.pathname))return u.href;}catch(_){}}return '';};
+   const rows=nodes.filter(hibShown).map(n=>({n,u:urlFrom(n)})).filter(r=>r.u);   // hidden tab panes / menus do not count
+   if(!rows.length)return '';
+   const cur=rows.find(r=>r.n.matches('.active,.selected,.current,[aria-selected="true"],[aria-pressed="true"],[aria-current]:not([aria-current="false"])'));
+   if(cur)return cur.u;
+   const distinct=new Set(rows.map(r=>r.u));
+   return distinct.size===1?rows[0].u:'';
+  }catch(_){return '';}
+ }
  function titleOf(el){return (el.querySelector('.hero-tv-title,.data h3,.data h2,h3,h2,img[alt]')?.textContent||el.querySelector('img[alt]')?.getAttribute('alt')||el.getAttribute('title')||'').trim().slice(0,140);}
+ /* HIB394_IMAGE_WRAPPER_NOT_A_VIDEO_CARD: hosts the image scanner (hib_img_content.js /
+  * hib_img_background.js) already owns exclusively - OUO-style shorteners, the
+  * confirmed-direct-image hosts its chain resolver terminates on, and the known
+  * wrapper/gallery hosts its generic resolver understands. Keep this list aligned with
+  * the hosts recognized across hib_img_background.js (hibV210SupportedDestination /
+  * hibV210TerminalImage) and hib_img_content.js (hib257IsImageTwist and friends); it is
+  * intentionally host-based, not site-based, so it stays global/non-site-specific. */
+ const HIB_IMAGE_WRAPPER_HOSTS=/(^|\.)(ouo\.io|ouo\.press|imagetwist\.com|turboimagehost\.com|turboimg\.net|imagehost\.website|orangepix\.is|imgpv\.com|pixhost\.to|pixhost\.cc|ibb\.co|shotcan\.com)$/i;
+ function isHibImageWrapperDestination(href){
+  try{return HIB_IMAGE_WRAPPER_HOSTS.test(new URL(href,location.href).hostname.replace(/^www\./,''));}
+  catch(_){return false;}
+ }
  // RC158 / POST_CARD_ADAPTER: reusable outer-container adapter. Site opt-in
  // is stored separately from registration and never modifies player settings.
  function postContainer(el){if(!(el instanceof Element))return null;const post=el.closest('[id^="post-"],.post');if(!post)return null;
@@ -108,6 +231,7 @@
  }
  function postCard(el){const card=postContainer(el);if(!card)return null;
   const url=urlOf(card);if(!url)return null;
+  if(isHibImageWrapperDestination(url))return null;   /* HIB394_IMAGE_WRAPPER_NOT_A_VIDEO_CARD: see note by isHibImageWrapperDestination() */
   const r=card.getBoundingClientRect();if(r.width<35||r.height<35)return null;
   // RC159: post-fix is HIT TESTING only; retain semantic classification.
   // More specific selectors take priority; unrecognized posts remain generic.
@@ -170,7 +294,7 @@
  // RC225: reject gallery/layout wrappers and primary-player containers.
  // Classification is based on geometry and independent media destinations,
  // not a site-specific exclusion. Individual recommendations remain eligible.
- function invalidCardContainer(el){
+ function invalidCardContainer(el,manual){
   const r=el.getBoundingClientRect();
   if(r.width<35||r.height<35)return true;
   const imgs=el.querySelectorAll('img');
@@ -181,6 +305,8 @@
   const manyImages=imgs.length>=4&&r.width>innerWidth*0.40;
   const player=el.querySelector('video,iframe[src]');
   const primaryPlayer=!!player&&r.width>innerWidth*0.40&&r.height>innerHeight*0.45;
+  /* 3.1.135: a card chosen by the user (a saved card type) may be as big as a hero / spotlight carousel: only the 'several different videos in one block' test (multiTile) still applies to it */
+  if(manual)return multiTile;
   return huge||multiTile||manyImages||primaryPlayer;
  }
 
@@ -192,14 +318,35 @@
   * ancestor that still holds exactly one member link and is at most 2.5x the link's area (so the title under the picture is part of the card).
   * Skipped: navigation (nav / header / footer / menus), tiny links, and groups whose addresses all start with a category-like first folder
   * (/tag/, /category/, /genre/ ...: lists of topics, not videos). Existing family rows are never duplicated (overlap check). */
+ /* Use the current series heading only for its own episode links.
+  * Never label recommendations for other series with this heading. */
+ function structuralEpisodeTitle(card,url){
+   try{
+     const current=new URL(location.href);
+     const destination=new URL(url,current.href);
+     if(destination.origin!==current.origin)return '';
+     const parts=current.pathname.split('/').filter(Boolean);
+     const target=destination.pathname.split('/').filter(Boolean);
+     if(parts.length!==2||parts[0]!=='watch')return '';
+     if(target.length!==3||target[0]!=='watch'||target[1]!==parts[1])
+       return '';
+     const match=/^episode-(\d+)$/i.exec(target[2]);
+     if(!match)return '';
+     const heading=(document.querySelector('main h1')||
+                    document.querySelector('h1'))?.textContent
+                    ?.trim().replace(/\s+/g,' ');
+     if(!heading||heading.length>180)return '';
+     return heading+' — Episode '+match[1];
+   }catch(_){return '';}
+ }
  function structuralCardRows(seen){
   const out=[];
-  const stable=c=>c&&c.length<60&&!/^(active|current|selected|hover|focus|is-|has-|js-|slick-|owl-|swiper-|show|hide|open|visible|loaded|lazy|ng-)/i.test(c);
+  const stable=c=>c&&c.length<60&&!/^(?:has-(?:parent|children)|favou?rit(?:e|ed)|is-favou?rit(?:e|ed)|bookmarked|liked|is-liked)$/i.test(c)&&!/^(active|current|selected|hover|focus|is-|has-|js-|slick-|owl-|swiper-|show|hide|open|visible|loaded|lazy|ng-)/i.test(c)&&!/[:\[\]\/]/.test(c)&&!/^(?:bg-|border-|shadow-|ring-|outline-|opacity-|text-|from-|to-|via-)/i.test(c);
   const sig=el=>el.tagName.toLowerCase()+'.'+[...el.classList].filter(stable).sort().join('.');
   const bgOnly=a=>{for(const d of a.querySelectorAll('div,span')){const b=getComputedStyle(d).backgroundImage;if(b&&b!=='none'&&/url\(/.test(b)){const r=d.getBoundingClientRect();if(r.width>=60&&r.height>=40)return true;}}return false;};
   const groups=new Map(),taken=new Set();
   const skip=el=>el.closest('nav,header,footer,[role=navigation],.menu,.navbar,.breadcrumb,#hib-rc184-picker,#hib-rc163-overlay-layer,#hib-rc155-highlight');
-  const add=(a,url,r)=>{if(taken.has(a))return;taken.add(a);const key=sig(a)+'|'+(a.parentElement?sig(a.parentElement):'');(groups.get(key)||groups.set(key,[]).get(key)).push({a,url,r});};
+  const add=(a,url,r)=>{if(taken.has(a)||isHibImageWrapperDestination(url))return;taken.add(a);const key=sig(a)+'|'+(a.parentElement?sig(a.parentElement):'');(groups.get(key)||groups.set(key,[]).get(key)).push({a,url,r});};   /* HIB394_IMAGE_WRAPPER_NOT_A_VIDEO_CARD: see note by isHibImageWrapperDestination() */
   for(const a of document.querySelectorAll('a[href]')){
    if(skip(a))continue;
    const r=a.getBoundingClientRect();if(r.width<90||r.height<60)continue;
@@ -207,6 +354,18 @@
    const url=urlOf(a);if(!url)continue;
    add(a,url,r);
   }
+  /* 3.1.129 BUTTON CARDS (animeidhentai: every card is a <button class="card"> inside a rail, no link at all; the address lives in the page's React data). The same structural rule as for links:
+   * a big BUTTON / role=button with a picture whose destination can be read (urlOf falls back to reactDestination for an element without links) joins the groups, so >= 3 identical cards with
+   * different destinations become cards. At most 400 buttons are examined; navigation / header / footer / menus are skipped as before. */
+  const dgn={links:0,linkPic:0,linkUrl:0,buttons:0,buttonPic:0,buttonUrl:0,groups:0,smallGroups:0,fewUrls:0,widthMismatch:0,categoryOnly:0,overlap:0};
+  {let examined=0;for(const a of document.querySelectorAll('button,[role=button]')){
+   if(++examined>400)break;
+   if(skip(a))continue;
+   const r=a.getBoundingClientRect();if(r.width<90||r.height<60)continue;
+   dgn.buttons++;if(!a.querySelector('img,picture,video')&&!bgOnly(a))continue;dgn.buttonPic++;
+   const url=urlOf(a);if(!url)continue;dgn.buttonUrl++;
+   add(a,url,r);
+  }}
   /* RC445b PICTURE-FIRST: the picture is NOT inside the link (xanimeporn: <li><img><a>title</a></li>). For every big picture the highest ancestor that still holds
    * exactly ONE distinct web address and is at most 3x the picture's area is a card candidate (its link need not wrap the picture). */
   for(const img of document.querySelectorAll('img')){
@@ -222,12 +381,12 @@
    if(best)add(best,bestUrl,best.getBoundingClientRect());
   }
   for(const members of groups.values()){
-   if(members.length<3)continue;
-   const urls=new Set(members.map(m=>m.url));if(urls.size<3)continue;
+   dgn.groups++;if(members.length<3){dgn.smallGroups++;continue;}
+   const urls=new Set(members.map(m=>m.url));if(urls.size<3){dgn.fewUrls++;continue;}
    const widths=members.map(m=>m.r.width).sort((x,y)=>x-y),med=widths[Math.floor(widths.length/2)];
-   const fit=members.filter(m=>m.r.width>=med*0.7&&m.r.width<=med*1.3);if(fit.length<3)continue;
+   const fit=members.filter(m=>m.r.width>=med*0.7&&m.r.width<=med*1.3);if(fit.length<3){dgn.widthMismatch++;continue;}
    const topFolders=new Set(fit.map(m=>{try{return new URL(m.url).pathname.split('/')[1]||'';}catch(_){return '';}}));
-   if([...topFolders].every(f=>/^(?:categories|category|models|model|tags|tag|genres|genre|search|series|brands|brand|studios|studio|artists|artist)$/i.test(f)))continue;
+   if([...topFolders].every(f=>/^(?:categories|category|models|model|tags|tag|genres|genre|search|series|brands|brand|studios|studio|artists|artist)$/i.test(f))){dgn.categoryOnly++;continue;}
    const set=new Set(fit.map(m=>m.a));
    for(const m of fit){
     let card=m.a;
@@ -240,9 +399,10 @@
     }
     if(seen.has(card)||invalidCardContainer(card))continue;
     if([...seen].some(e=>e.contains(card)||card.contains(e)))continue;
-    out.push({el:card,type:'Repeated image/link cards',url:m.url,title:titleOf(card)||(card.textContent||'').trim().replace(/\s+/g,' ').slice(0,100),visible:!!card.getClientRects().length,clone:!!card.closest('.cloned,.owl-cloned,.slick-cloned'),rect:card.getBoundingClientRect(),adapter:'STRUCTURAL'});
+    out.push({el:card,type:'Repeated image/link cards',url:m.url,title:structuralEpisodeTitle(card,m.url)||titleOf(card)||String(card.innerText||card.textContent||'').trim().replace(/\s+/g,' ').slice(0,100),visible:!!card.getClientRects().length,clone:!!card.closest('.cloned,.owl-cloned,.slick-cloned'),rect:card.getBoundingClientRect(),adapter:'STRUCTURAL'});
    }
   }
+  try{log('STRUCTURAL_SUMMARY',{...dgn,cardsFound:out.length});}catch(_){}
   return out;
  }
    /* ===== START 1A — PHYSICAL CARD SCANNING / DEDUPLICATION ===== */
@@ -258,6 +418,21 @@ function scan(){const seen=new Set(),rows=[];
    if(postFix&&postContainer(el))continue;
    if(fam.type==='Generic image/link cards' && (el.closest('article.item')||el.querySelectorAll('img').length===0))continue;
    const href=urlOf(el);if(!href)continue;
+   /* HIB394_IMAGE_WRAPPER_NOT_A_VIDEO_CARD: there are supposed to be exactly
+    * two scanners in HIB - the image scanner (OUO/ImageTwist/ImgPV/XXPICS/
+    * generic image-site wrapper links) and this video/card scanner - and
+    * they must never both claim the same element. A generic post template
+    * (pasted release HTML, reused across many sites) can wrap a single
+    * image-preview link in markup that happens to match one of the broad
+    * generic family selectors above (.thumb, .item, .post, etc.), even
+    * though its destination is a link the image scanner already owns
+    * exclusively. Recognize those destinations by host and refuse to
+    * register them as a video card at all, under ANY family - this is what
+    * produced the stuck, wrong-looking plain spinner on a sukebei
+    * ".:VIDEO PREVIEWS:." contact-sheet image link (an OUO-style wrapper),
+    * fighting with the image scanner's own hover handling for the same
+    * element. */
+   if(isHibImageWrapperDestination(href))continue;
    // RC230: a generic media card must lead to a media item, not category/model
    // navigation. Sidebars that reuse .item and img are not video inventory.
    // Respect different link schemes; don't require /video globally.
@@ -270,15 +445,320 @@ function scan(){const seen=new Set(),rows=[];
   }}
   // RC430: class-independent pass for card groups the families above did not recognise (see structuralCardRows).
   try{for(const row of structuralCardRows(seen)){seen.add(row.el);rows.push(row);}}catch(e){log('STRUCTURAL_CARD_ERROR',String(e));}
+
+
+   /* HIB 3.1.192: GENERIC CONSISTENT OUTER CARD LEVEL.
+    * Images are immutable anchors; candidates are peer-tested wrappers.
+    * Do not select picture or link elements as the physical card.
+    * Do not merge neighboring thumbnails or collapse shared URLs.
+    */
+   try{
+    const rect=el=>el.getBoundingClientRect();
+    const visible=img=>{
+     const r=rect(img);
+     return r.width>=60&&r.height>=50;
+    };
+    const keyOf=el=>{
+     if(!el)return '';
+     const classes=[...el.classList]
+      .filter(c=>c.length<60)
+      .filter(c=>!/^(?:has-(?:parent|children)|favou?rit(?:e|ed)|is-favou?rit(?:e|ed)|bookmarked|liked|is-liked)$/i.test(c))
+      .filter(c=>!/^(?:active|selected|hover|focus|loading|loaded)$/i.test(c))
+      .filter(c=>!/\d{3,}/.test(c))
+      .sort();
+     const structural=classes.filter(c=>
+       !/^(?:bg-|border-|shadow-|ring-|outline-|opacity-|text-|from-|to-|via-|w-|h-|min-|max-|p-|px-|py-|m-|mx-|my-)/i.test(c));
+      return el.localName+'.'+structural.slice(0,2).join('.');
+    };
+    const approx=(x,y,tolerance)=>
+     Math.abs(x-y)<=Math.max(x,y)*tolerance;
+    const nearSize=(a,b)=>
+     approx(a.width,b.width,0.055)
+     &&approx(a.height,b.height,0.07);
+    const area=r=>r.width*r.height;
+    const overlap=(a,b)=>
+     Math.max(0,Math.min(a.right,b.right)-Math.max(a.left,b.left))
+     *Math.max(0,Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top));
+
+     const anchors=[];
+     const usedImages=new Set();
+
+     /* v3.1.197: automatic image families start at a general class. */
+     const imageFamilyCache=new Map();
+     const imageFamily=img=>{
+      const tag=img.localName;
+      const state=/^(?:has-|is-|active$|current$|selected$|hover$|focus$|loaded$|loading$|open$|opened$|hidden$|visible$|favou?rit(?:e|ed)$|bookmarked$|liked$)/i;
+      const stable=[...img.classList].filter(c=>
+       c&&c.length<120&&!state.test(c)
+       &&!/\d{3,}/.test(c)&&!/[:\[\]@]/.test(c));
+      if(!stable.length)return tag;
+
+      const cacheKey=tag+'|'+stable.join('|');
+      if(imageFamilyCache.has(cacheKey))
+       return imageFamilyCache.get(cacheKey);
+
+      const selected=pickerThumbnailClassLevels(img)[0]||tag;
+      imageFamilyCache.set(cacheKey,selected);
+      return selected;
+     };
+
+
+    for(const img of document.querySelectorAll('img')){
+     if(!visible(img))continue;
+     if(img.closest('nav,header,footer,[role="navigation"],#hib-rc184-picker,#hib-rc163-overlay-layer'))
+      continue;
+     const link=img.closest('a[href]');
+     if(!link)continue;
+     let url='';
+     try{
+      const u=new URL(link.getAttribute('href'),location.href);
+      if(!/^https?:$/.test(u.protocol)||u.href===location.href)
+       continue;
+      url=u.href;
+     }catch(_){continue;}
+     if(usedImages.has(img))continue;
+     usedImages.add(img);
+     anchors.push({img,link,url,family:imageFamily(img)});
+    }
+
+    const candidates=[],cohorts=new Map();
+    for(const anchor of anchors){
+     const imageRect=rect(anchor.img);
+     for(let node=anchor.img.parentElement,depth=1;
+         node&&depth<=9&&node!==document.body
+          &&node!==document.documentElement;
+         node=node.parentElement,depth++){
+      if(node.matches('nav,header,footer,[role="navigation"]'))
+       break;
+
+      const children=[...node.querySelectorAll('img')].filter(visible);
+      if(children.length!==1||children[0]!==anchor.img)break;
+      if(!node.contains(anchor.link))continue;
+      if(!node.matches('div,article,li,section,[role="listitem"]'))
+       continue;
+
+      const r=rect(node);
+      if(r.width<imageRect.width-2||r.height<imageRect.height-2)
+       continue;
+      if(invalidCardContainer(node))continue;
+
+      const mediaDestinations=new Set();
+      for(const a of node.querySelectorAll('a[href]')){
+       if(!a.querySelector('img,picture,video'))continue;
+       try{
+        const u=new URL(a.getAttribute('href'),location.href);
+        if(/^https?:$/.test(u.protocol))
+         mediaDestinations.add(u.href);
+       }catch(_){}
+      }
+      if(mediaDestinations.size!==1
+         ||!mediaDestinations.has(anchor.url))continue;
+
+      const groupKey=anchor.family+'|'+keyOf(node);
+      const item={anchor,node,r,depth,groupKey};
+      candidates.push(item);
+      if(!cohorts.has(groupKey))cohorts.set(groupKey,[]);
+      cohorts.get(groupKey).push(item);
+     }
+    }
+
+    const winners=new Map();
+    for(const c of candidates){
+     const group=cohorts.get(c.groupKey)||[];
+     const peers=group.filter(p=>{
+      if(p.anchor.img===c.anchor.img)return false;
+      if(!nearSize(c.r,p.r))return false;
+      const smaller=Math.min(area(c.r),area(p.r));
+      return overlap(c.r,p.r)<=smaller*0.01;
+     });
+     /* 3.1.193: physical peer identity is the thumbnail element.
+      * Multiple independent cards may share the same destination URL.
+      * Existing size, overlap, and cohort checks still apply. */
+     const peerImages=new Set(peers.map(p=>p.anchor.img));
+     const ir=rect(c.anchor.img);
+      // A general-class thumbnail is a valid starting point on its own.
+      // Earlier candidate checks already require one visible image,
+      // one matching media destination and a valid physical wrapper.
+      // Peer support improves ranking; it does not gate detection.
+      const generalFallback=
+       peerImages.size<2&&
+       c.anchor.family.includes('.')&&
+       c.depth>=2&&
+       c.r.width<=ir.width*1.6&&
+       area(c.r)<=area(ir)*4;
+      if(peerImages.size<2&&!generalFallback)continue;
+
+     // Prefer the consistent cohort with widest membership.
+     // At equal membership, choose the nearest valid outer
+     // wrapper, so an enclosing grid/section never wins.
+     const score=peerImages.size>=2
+       ?peerImages.size*1000-c.depth
+       :100+c.depth;
+     const old=winners.get(c.anchor.img);
+     if(!old||score>old.score)
+      winners.set(c.anchor.img,{...c,score});
+    }
+
+    let promoted=0,added=0,duplicatesAvoided=0;
+    const assigned=new Set();
+
+    for(const choice of winners.values()){
+     const {anchor,node}=choice;
+     if(assigned.has(node))continue;
+
+     const matched=rows.filter(row=>{
+      if(!row.el?.isConnected||row.manual)return false;
+      let same=false;
+      try{
+       same=new URL(row.url,location.href).href===anchor.url;
+      }catch(_){}
+      return same&&(row.el===anchor.img
+       ||row.el.contains(anchor.img)
+       ||anchor.img.contains(row.el));
+     });
+
+     // Keep specialist families authoritative.
+     const specialist=matched.find(row=>
+      /^(?:Featured carousel|Episode cards|3D cards|Series\/category cards|Native video)$/
+       .test(row.type)
+     );
+     if(specialist)continue;
+
+     if(matched.length){
+      const row=matched[0];
+      if(row.el!==node){
+       seen.delete(row.el);
+       row.el=node;
+       row.rect=rect(node);
+       row.visible=!!node.getClientRects().length;
+       row.adapter='AUTO_CONSISTENT_PEER_CARD';
+       seen.add(node);
+       promoted++;
+      }
+      // Remove only redundant automatic representations
+      // of this exact image AND destination.
+      for(const redundant of matched.slice(1)){
+       const at=rows.indexOf(redundant);
+       if(at>=0){
+        rows.splice(at,1);
+        seen.delete(redundant.el);
+        duplicatesAvoided++;
+       }
+      }
+     }else{
+      if(rows.some(r=>r.el===node))continue;
+      rows.push({
+       el:node,
+       type:'Repeated image/link cards',
+       url:anchor.url,
+       title:titleOf(node)||anchor.img.alt||'',
+       visible:!!node.getClientRects().length,
+       clone:!!node.closest('.cloned,.owl-cloned,.slick-cloned'),
+       rect:rect(node),
+       adapter:'AUTO_CONSISTENT_PEER_CARD'
+      });
+      seen.add(node);
+      added++;
+     }
+     assigned.add(node);
+    }
+
+    log('AUTO_CONSISTENT_PEER_CARD_SUMMARY',{
+     anchors:anchors.length,
+     candidates:candidates.length,
+     cohorts:cohorts.size,
+     winners:winners.size,
+     promoted,
+     added,
+     duplicatesAvoided
+    });
+   }catch(error){
+    log('AUTO_CONSISTENT_PEER_CARD_ERROR',String(error));
+   }
+
+
+  /* HIB 3.1.47: a plain <video> player (not inside any card found above) whose source is a direct media file (.mp4 .m4v .webm .ogv .mov .mkv .m3u8) is a card of its own, so the hover circle
+   * appears on it like on a thumbnail. Needed for pages that are just a video (test pages, file indexes, forum posts); page players without a direct file address are not touched. */
+  try{
+   const directExt=/\.(?:mp4|m4v|webm|ogv|mov|mkv|m3u8|mpd)$/i;
+   for(const v of document.querySelectorAll('video')){
+    if(rows.some(r=>r.el===v||r.el.contains(v)||v.contains(r.el)))continue;
+    if(v.closest('#hib-v101-player,#hib-rc184-picker,nav,header,footer'))continue;
+    const b=v.getBoundingClientRect();if(b.width<160||b.height<90)continue;
+    let src='';
+    /* 3.1.62: sites that load video lazily keep the address in data-src until the video scrolls into view (the HEVC demo page: <source data-src=...> becomes src later): that address counts too */
+    for(const raw of [v.currentSrc,v.getAttribute('src'),v.getAttribute('data-src'),...[...v.querySelectorAll('source')].map(x=>x.getAttribute('src')||x.getAttribute('data-src'))]){
+     if(!raw||/^(?:blob|data):/i.test(raw))continue;
+     try{const u=new URL(raw,document.baseURI);if(/^https?:$/.test(u.protocol)&&directExt.test(u.pathname)&&u.href.length<=2048){src=u.href;break;}}catch(_){}
+    }
+    /* HIB 3.1.68: a video fed by a streaming library (hls.js / dash.js: a blob: address, the stream's own manifest is requested by the page) has no address of its own. The background remembers the
+     * manifest the tab requested (the same lookup "Play with HIB" uses); once known, that address is the card's source, so the hover check can run on such a player too. */
+    if(!src&&/^blob:/i.test(String(v.currentSrc||v.getAttribute('src')||''))){
+     const mem=(window.__hibBlobMem=window.__hibBlobMem||new WeakMap());const m=mem.get(v);
+     if(m&&m.url)src=m.url;
+     else if(!m||Date.now()-m.at>8000){
+      mem.set(v,{at:Date.now(),url:null});
+      try{browser.runtime.sendMessage({type:'hib-tab-media'}).then(r=>{mem.set(v,{at:Date.now(),url:r&&r.url||null});if(r&&r.url)setTimeout(()=>{try{scan();}catch(_){}},60);}).catch(()=>{});}catch(_){}
+     }
+    }
+    if(!src)continue;
+    seen.add(v);rows.push({el:v,type:'Native video',url:src,title:v.getAttribute('title')||v.getAttribute('alt')||document.title||'Video',visible:!!v.getClientRects().length,clone:false,rect:b});
+   }
+  }catch(e){log('NATIVE_VIDEO_CARD_ERROR',String(e));}
   // RC188 / MANUAL + AUTOMATIC MERGE START
   // Manual rules are additive. They must NEVER clear the auto inventory or
   // remove automatically detected peers in another section of the page.
   const autoCount=rows.length, manualCandidates=[];
-  for(const rule of learnedRules){try{for(const el of document.querySelectorAll(rule.selector)){
+  for(const rule of learnedRules){try{for(const el of document.querySelectorAll(hibRuleCardSel(rule))){
    if(el.closest('#hib-rc184-picker,#hib-rc163-overlay-layer')||el.matches('#hib-rc184-selection-outline,#hib-rc157-hover-outline'))continue;
-   const b=el.getBoundingClientRect();if(b.width<30||b.height<30||invalidCardContainer(el)||(!rule.thumbnailSelector&&!hasCardMedia(el)))continue;
-   const href=urlOf(el)||el.closest('a[href]')?.href||'';if(!href&&!isActionCard(el))continue;
-   manualCandidates.push({el,type:rule.type||'Learned cards',url:href,title:cardTitle(el),visible:!!el.getClientRects().length,clone:false,adapter:'LEARNED:'+rule.selector,thumbnailSelector:rule.thumbnailSelector||null,manual:true});
+   const b=el.getBoundingClientRect();if(b.width<30||b.height<30||invalidCardContainer(el,true)||(!rule.thumbnailSelector&&!hasCardMedia(el)))continue;
+   const href=urlOf(el)||el.closest('a[href]')?.href||dataUrlOf(el)||'';
+    // HIB 3.1.37: A manually selected native video with one usable
+    // media URL is eligible even without a hyperlink or button.
+    // Ordinary image/gallery cards retain their existing requirements.
+    const nativeSource=(()=>{
+      if(!(el instanceof HTMLVideoElement))return '';
+      const sources=[
+        el.currentSrc,
+        el.getAttribute('src'),
+        ...[...el.querySelectorAll('source[src]')].map(s=>s.getAttribute('src'))
+      ];
+      for(const raw of sources){
+        if(!raw)continue;
+        try{
+          const u=new URL(raw,document.baseURI);
+          if(/^https?:$/.test(u.protocol)&&
+             /\.(?:mp4|m4v|webm|ogv|mov|mkv|m3u8)$/i.test(u.pathname)&&
+             u.href.length<=2048)return u.href;
+        }catch(_){}
+      }
+      return '';
+    })();
+    // HIB394_MANUAL_IFRAME_CARD: a manually selected card whose only content is a cross-origin
+    // (or same-origin) <iframe> embed - no href, no button, no native <video> - is eligible too,
+    // using the iframe's own address as the card's destination. Without this, a card like a
+    // video-grid wrapper around a third-party embed is silently dropped here and never hovers.
+    /* HIB395_AD_FRAME_SKIP: a player can be covered by the page's own ad overlay holding an ad-network <iframe>
+     * (seen: a full-size "click to dismiss" layer with a JuicyAds frame in its middle, sitting over the real embed).
+     * The first iframe found, or an iframe matched by a broad learned rule, could be that ad frame - it then became the
+     * card, got its own capture layer on top of the real player, and the hover scanned the ad. Ad-network frames
+     * (same host list the scan already rejects) are never a card's frame; the largest real embed is used instead. */
+    const hibAdFrame=f=>{try{return /(?:adshow|adserver|doubleclick|googlesyndication|imasdk|exoclick|trafficjunky|juicyads|jads\.co|emberglade|clickadu|adsterra|propeller|popcash|popunder|tsyndicate|realsrv|havenclick|advertis|affiliate)/i.test(String(f.getAttribute('src')||f.src||''));}catch(_){return false;}};
+    const allFrames=el.matches('iframe')?[el]:[...el.querySelectorAll('iframe')];
+    if(allFrames.length&&allFrames.every(hibAdFrame)&&!href&&!nativeSource)continue;   // only ad frames inside: not a video card
+    const frameEl=(()=>{
+      let best=null,bestArea=0;
+      for(const f of allFrames){
+       if(hibAdFrame(f))continue;
+       try{const u=new URL(f.getAttribute('src')||f.src||'',document.baseURI);if(!/^https?:$/.test(u.protocol))continue;}catch(_){continue;}
+       const r=f.getBoundingClientRect(),a=r.width*r.height;
+       if(!best||a>bestArea){best=f;bestArea=a;}
+      }
+      return best;
+    })();
+    if(!href&&!isActionCard(el)&&!nativeSource&&!(el instanceof HTMLVideoElement)&&!frameEl)continue;
+    const cardURL=href||nativeSource||(frameEl?frameEl.src:'');
+   manualCandidates.push({el,type:rule.type||'Learned cards',url:cardURL,title:cardTitle(el),visible:!!el.getClientRects().length,clone:false,adapter:'LEARNED:'+rule.selector,thumbnailSelector:rule.thumbnailSelector||null,manual:true,dyn:true,frameEl:frameEl||null});
   }}catch(e){log('LEARNED_RULE_ERROR',{selector:rule.selector,error:String(e)});}}
   // Only collapse auto/manual matches when they demonstrably cover the same
   // card. Containment alone is insufficient: gallery ancestors and sidebar
@@ -399,8 +879,53 @@ function scan(){const seen=new Set(),rows=[];
   const counts={};for(const fam of families)counts[fam.type]=inventory.filter(r=>r.type===fam.type).length;if(postFix)counts['Post cards (other)']=inventory.filter(r=>r.type==='Post cards (other)').length;counts['Learned cards']=inventory.filter(r=>r.type==='Learned cards').length;
   counts['Auto detected']=inventory.filter(r=>!r.manual).length;counts['Manual detected']=inventory.filter(r=>!!r.manual).length;counts['Auto/manual overlaps']=overlapCount;counts['Total unique cards']=inventory.length;
   const signature=JSON.stringify(counts);if(signature!==lastInventorySignature){lastInventorySignature=signature;log('CARD_COUNTS_CHANGED',{counts,total:inventory.length});}
+  syncFrameCaptures();
+ }
+ /* HIB394_MANUAL_IFRAME_CARD / FRAME CAPTURE OVERLAY:
+  * A cross-origin (or same-origin) <iframe> routes its own pointer events to its own document;
+  * the parent page - and so HIB's window-level hover/right-click listeners - never see a
+  * pointermove/pointerdown/contextmenu whose coordinates land inside the iframe's rect. A manual
+  * card built around one (RC227's "div.tv-series-image > iframe" case) would otherwise never hover
+  * or right-click no matter how correctly it is detected above.
+  * Fix: lay a plain, same-document div over the iframe's own rect, kept in sync with scroll/resize/
+  * rescans. Being a normal element in THIS document, the browser hit-tests and routes events to it
+  * normally, so every existing window-level listener (pointerover/pointermove/pointerdown/
+  * contextmenu) fires exactly as it does for any other card. relevant() is taught to treat the div
+  * as the card's own element (captureDivRow). A genuine left click still has to reach the site's
+  * own player beneath: on pointerdown button 0 the div goes pointer-events:none for one tick (long
+  * enough for the browser to re-hit-test the matching mousedown/mouseup/click straight through to
+  * the iframe), then pointer-events:auto again right after. Right-click is left alone - it should
+  * open HIB, not the site's own context menu. */
+ const frameCaptureLayer=document.createElement('div');frameCaptureLayer.id='hib-rc394-frame-capture-layer';
+ Object.assign(frameCaptureLayer.style,{position:'fixed',inset:'0',zIndex:'999999',pointerEvents:'none'});
+ const captureDivRow=new Map(); // capture div -> the manual card's own element (what relevant() must resolve to)
+ const captureDivByEl=new Map(); // manual card element -> its capture div
+ function frameCapturePointerDown(e){
+  if(e.button!==0)return; // only a real left click passes through; right-click stays ours
+  const div=e.currentTarget;div.style.pointerEvents='none';
+  setTimeout(()=>{div.style.pointerEvents='auto';},0);
+ }
+ function syncFrameCaptures(){
+  if(!document.documentElement)return;
+  if(!frameCaptureLayer.isConnected)document.documentElement.appendChild(frameCaptureLayer);
+  const wanted=new Set(inventory.filter(r=>r.manual&&r.frameEl&&r.frameEl.isConnected).map(r=>r.el));
+  for(const [el,div] of [...captureDivByEl])if(!wanted.has(el)){div.remove();captureDivRow.delete(div);captureDivByEl.delete(el);}
+  for(const row of inventory){
+   if(!row.manual||!row.frameEl||!row.frameEl.isConnected)continue;
+   let div=captureDivByEl.get(row.el);
+   if(!div){
+    div=document.createElement('div');div.className='hib-rc394-frame-capture';
+    Object.assign(div.style,{position:'fixed',pointerEvents:'auto',background:'transparent'});
+    div.addEventListener('pointerdown',frameCapturePointerDown);
+    frameCaptureLayer.appendChild(div);captureDivByEl.set(row.el,div);captureDivRow.set(div,row.el);
+   }
+   const b=row.frameEl.getBoundingClientRect();
+   if(b.width<8||b.height<8||b.bottom<0||b.right<0||b.top>innerHeight||b.left>innerWidth){div.style.display='none';continue;}
+   Object.assign(div.style,{display:'block',left:b.left+'px',top:b.top+'px',width:b.width+'px',height:b.height+'px'});
+  }
  }
  function relevant(target){if(!(target instanceof Element))return null;
+  if(captureDivRow.has(target))target=captureDivRow.get(target);
   // RC188: prefer configured/manual card in nested or post-fix layouts.
   let cur=target;while(cur&&cur!==document.documentElement){const row=inventory.find(r=>r.el===cur&&r.manual);if(row)return row;cur=cur.parentElement;}
   if(postFix){const post=postContainer(target);if(post){const row=inventory.find(r=>r.el===post);if(row)return row;}}
@@ -416,13 +941,13 @@ function scan(){const seen=new Set(),rows=[];
  overlayLayer.appendChild(outline);
   // RC186: Optional learned thumbnail highlight; automatic hover/detection otherwise unchanged.
   const thumbnailOutline=document.createElement('div');thumbnailOutline.id='hib-rc186-thumbnail-outline';
-  Object.assign(thumbnailOutline.style,{position:'absolute',display:'none',pointerEvents:'none',boxSizing:'border-box',border:'2px dashed #ffd42a',background:'transparent'});
+  Object.assign(thumbnailOutline.style,{position:'absolute',display:'none',pointerEvents:'none',boxSizing:'border-box',border:'2px dashed #ff3030',background:'transparent'});
   overlayLayer.appendChild(thumbnailOutline);
   function paintedThumbnail(){
     if(!hovered)return null;
     for(const rule of learnedRules){if(!rule.thumbnailSelector||!rule.selector)continue;
-      try{const card=hovered.el.matches(rule.selector)?hovered.el:hovered.el.closest(rule.selector)||hovered.el.querySelector(rule.selector);
-        if(card){const thumb=card.matches(rule.thumbnailSelector)?card:card.querySelector(rule.thumbnailSelector);if(thumb)return thumb;}
+      try{const cs=hibRuleCardSel(rule),ts=hibRuleThumbSel(rule);const card=hovered.el.matches(cs)?hovered.el:hovered.el.closest(cs)||hovered.el.querySelector(cs);
+        if(card){const thumb=card.matches(ts)?card:card.querySelector(ts);if(thumb)return thumb;}
       }catch(_){}}
     return null;
   }
@@ -442,6 +967,11 @@ let pickPreviewOk=false,pickSavedReadOnly=false;
   function ensureOverlay(){
    if(!overlayLayer.isConnected&&document.documentElement)
     document.documentElement.appendChild(overlayLayer);
+   /* HIB395_OUTLINE_AFTER_BODY: the layer is z-index 1 so site menus stay above it. A layer that ended up BEFORE <body> (attached
+    * before the body existed) loses the tie against a page container that is also z-index 1 (seen: an opaque main#site-container),
+    * and the whole hover outline is painted under the page. Keeping it after <body> makes the tie go to the outline. */
+   else if(document.body&&overlayLayer.parentNode===document.documentElement&&(overlayLayer.compareDocumentPosition(document.body)&Node.DOCUMENT_POSITION_FOLLOWING))
+    document.documentElement.appendChild(overlayLayer);
    overlayLayer.style.zIndex=picker?'2147483646':'1';
   }
  /* RC476: the cyan card outline / yellow thumbnail outline are working aids: shown while picking / inspecting cards, or when the user has switched Diagnostics mode ON (stored true). Plain browsing stays clean. */
@@ -451,6 +981,13 @@ let pickPreviewOk=false,pickSavedReadOnly=false;
   * regains focus (a change made in another tab / the Tools page is then never missed). */
  try{window.addEventListener('focus',()=>{browser.storage.local.get('hibDiagMode').then(v=>{const on=!!(v&&v.hibDiagMode===true);if(on!==hibOutlinesOn){hibOutlinesOn=on;if(!on)inspectMode=false;paintOutline();}}).catch(()=>{});});}catch(_){}
  function paintOutline(){ensureOverlay();
+  /* HIB 3.1.25: The inline gallery owns the viewport. */
+  if (document.getElementById('hib-v285-native-gallery')) {
+    outline.style.display = 'none';
+    thumbnailOutline.style.display = 'none';
+    return;
+  }
+
  /* RC499: the card the pointer is on always gets a dashed cyan outline, so a card can be recognised before anything is marked on it. While picking / inspecting cards or with
   * Diagnostics mode on it is the full 4 px outline (plus the yellow thumbnail outline); otherwise it is a light 1 px dash that stays out of the way. */
  /* Normal browsing uses the Imagus-style red 2px dashed hover. Cyan card and yellow thumbnail outlines are reserved for the picker. */
@@ -458,9 +995,13 @@ let pickPreviewOk=false,pickSavedReadOnly=false;
  if(!hovered||!outline.isConnected){outline.style.display='none';return;}positionOverlay(hovered.el,outline);
  if(!full){thumbnailOutline.style.display='none';return;}
  const thumb=paintedThumbnail();if(thumb)positionOverlay(thumb,thumbnailOutline);else thumbnailOutline.style.display='none';}
- function repositionAllOutlines(){paintOutline();for(const item of previewElements)positionOverlay(item.el,item.outline);if(picker&&pickTarget)pickUpdate();}
+ function repositionAllOutlines(){paintOutline();for(const item of previewElements)positionOverlay(item.el,item.outline);if(picker&&pickTarget)pickUpdate();syncFrameCaptures();}
  function clearHover(){hovered=null;outline.style.display='none';thumbnailOutline.style.display='none';}
- function setHover(row){if(hovered?.el===row?.el)return;clearHover();if(!row)return;hovered=row;paintOutline();log('CARD_HOVER',{type:row.type,url:row.url,title:row.title});}
+ /* 3.1.395: when a manually-learned card's title/url look wrong (e.g. an ad network has overwritten
+  * the saved element), diagnostics need to see what's actually inside it — so a manual row's outerHTML
+  * is captured alongside its hover/snapshot data, truncated so one ad takeover can't balloon a report. */
+ function manualDebugHTML(el){try{if(!el||!el.isConnected)return null;const html=String(el.outerHTML||'');return html.length>4000?html.slice(0,4000)+'…[truncated]':html;}catch(_){return null;}}
+ function setHover(row){if(hovered?.el===row?.el)return;clearHover();if(!row)return;hovered=row;paintOutline();log('CARD_HOVER',{type:row.type,url:row.url,title:row.title,...(row.manual?{html:manualDebugHTML(row.el)}:{})});}
  // RC157 / POINTER_HIT_TEST: identify the *actual* card under the mouse,
  // even when a decorative site overlay is painted above its link.
  function cardAtPoint(x,y){const hit=document.elementsFromPoint(x,y);for(const el of hit){const row=relevant(el);if(row)return row;}const manual=inventory.find(r=>r.manual&&(()=>{const b=r.el.getBoundingClientRect();return b.width>12&&b.height>12&&x>=b.left&&x<=b.right&&y>=b.top&&y<=b.bottom;})());if(manual)return manual;return inventory.find(r=>{const b=r.el.getBoundingClientRect();return b.width>12&&b.height>12&&x>=b.left&&x<=b.right&&y>=b.top&&y<=b.bottom;})||null;}
@@ -486,7 +1027,12 @@ let pickPreviewOk=false,pickSavedReadOnly=false;
    }
    return false;
   }
-  function onMove(e){if(picker)return;if(!enabled||inspectMode)return;
+  function onMove(e){
+    if (document.getElementById('hib-v285-native-gallery')) {
+      clearHover();
+      return;
+    }
+if(picker)return;if(!enabled||inspectMode)return;
    if(hibMenuOccludesCard(e.clientX,e.clientY)){clearHover();return;}const row=cardAtPoint(e.clientX,e.clientY)||relevant(e.target);setHover(row);if(row)paintOutline();}
  // RC157 / ELEMENT_INSPECTOR: capture the actual hit target, its ancestry,
  // nearby anchors and images, and explicit unmatched reasons in Copy Diagnostics.
@@ -517,6 +1063,27 @@ let pickPreviewOk=false,pickSavedReadOnly=false;
  // Clicking cards in training mode must NEVER activate page links or page JS handlers.
  // The picker controls are exempt so Save, Cancel, Up/Down, Preview still function.
  const pickerGuardTypes=['pointerdown','mousedown','pointerup','mouseup','click','auxclick','touchstart','touchend'];
+
+ /* 3.1.138 REVIEW CLICK CATCHER: while the review screen is shown, a click on a card that belongs to a saved card type selects that type (it is NOT passed to the page); every other click behaves normally. */
+ let hibReviewGuardOn=false;
+ function hibReviewGuard(e){
+  if(!picker||pickMode!=='review')return;
+  const target=e.target;
+  if(!(target instanceof Element)||target.closest('#hib-rc184-picker,#hib-rc163-overlay-layer,#hib-rc184-shield'))return;
+  if('button' in e&&e.button!==0)return;
+  const hit=stagedRules.some(r=>{try{return !!target.closest(r.selector)||target.matches(r.selector);}catch(_){return false;}});
+  /* RC auto-card inspection */
+  const autoHit=inventory.some(r=>
+   !r.manual&&r.el?.isConnected&&
+   (r.el===target||r.el.contains(target)));
+  if(!hit&&!autoHit)return;
+  if(e.cancelable)e.preventDefault();
+  e.stopImmediatePropagation();e.stopPropagation();
+  if(e.type==='click')hibReviewSelect(target);
+ }
+ const hibReviewGuardTypes=['pointerdown','mousedown','pointerup','mouseup','click','auxclick'];
+ function hibReviewGuardInstall(){if(hibReviewGuardOn)return;hibReviewGuardOn=true;for(const ty of hibReviewGuardTypes)window.addEventListener(ty,hibReviewGuard,{capture:true,passive:false});}
+ function hibReviewGuardRemove(){if(!hibReviewGuardOn)return;hibReviewGuardOn=false;for(const ty of hibReviewGuardTypes)window.removeEventListener(ty,hibReviewGuard,{capture:true});}
  let pickerGuardsInstalled=false;
  function pickerInputGuard(e){
   if(!picker)return;
@@ -528,7 +1095,32 @@ let pickPreviewOk=false,pickSavedReadOnly=false;
   if(e.cancelable)e.preventDefault();
   e.stopImmediatePropagation();
   e.stopPropagation();
-  if(e.type==='click' && target instanceof Element){chooseElement(target);}
+  if(e.type==='click' && target instanceof Element){
+   /* HIB393_PICKER_UNDER_SHIELD: pickerShield is a fixed, full-viewport div sitting on
+    * top of the page to catch clicks before the site's own JS sees them, so e.target on
+    * a click here is always the shield itself (one level above body) - never the real
+    * card the user clicked on. Hover already resolves the real element underneath via
+    * pickerUnderlying(); the click path has to do the same, or every pick starts from
+    * the shield and Up/Down has nothing real to step through. */
+   const real=pickerUnderlying(e.clientX,e.clientY)||target;
+   /* HIB394_PICK_CLICK_DIAG: temporary - log what the click actually resolved to and
+    * whether chooseElement threw, so a "no Next button" report can be diagnosed from
+    * Capture Diagnostics instead of guessed at from code alone. */
+   const describe=el=>{try{return el?(el.tagName?.toLowerCase()||'?')+(el.id?'#'+el.id:'')+(el.className&&typeof el.className==='string'?'.'+el.className.trim().replace(/\s+/g,'.').slice(0,80):''):String(el);}catch(_){return '?';}};
+   /* HIB394_PICK_CLICK_STACK_DIAG: temporary - dump the raw elementsFromPoint hit-test
+    * stack (tag + rendered size) so a degenerate overlay sitting in front of the real
+    * thumbnail (seen with a third-party ad script's overlay on at least one site) can be
+    * confirmed from Capture Diagnostics instead of inferred. */
+   try{
+    const stack=document.elementsFromPoint(e.clientX,e.clientY).slice(0,8).map(el=>{
+     try{const r=el.getBoundingClientRect();return describe(el)+'@'+Math.round(r.width)+'x'+Math.round(r.height);}
+     catch(_){return '?';}
+    });
+    log('PICK_CLICK_STACK',{stack});
+   }catch(_){}
+   log('PICK_CLICK',{target:describe(target),real:describe(real),fellBackToTarget:real===target});
+   try{chooseElement(real);}catch(err){log('PICK_CLICK_ERROR',{message:String(err&&err.message||err),stack:String(err&&err.stack||'').slice(0,500)});}
+  }
  }
  function installPickerInputGuards(){
   if(pickerGuardsInstalled)return;
@@ -543,13 +1135,135 @@ let pickPreviewOk=false,pickSavedReadOnly=false;
  // ================== CARD PICKER START — RC186 ==================
  // Single toolbar entry; staged thumbnail -> Next -> whole card -> Save Card.
  // All rules are kept in memory until Finish & Save Site. No player modifications.
- let stagedRules=[],pickMode='idle',skippedCandidates=new WeakSet(),suggestedCandidate=null,replaceExisting=false;
+ let pickSimilar=null,pickRemoveRules=[],stagedRules=[],pickMode='idle',skippedCandidates=new WeakSet(),suggestedCandidate=null,replaceExisting=false;
  const pickOutline=document.createElement('div');pickOutline.id='hib-rc184-selection-outline';
  Object.assign(pickOutline.style,{position:'absolute',pointerEvents:'none',display:'none',border:'4px dashed #00dfff',boxSizing:'border-box'});
    /* ===== END 1A — PHYSICAL CARD SCANNING / DEDUPLICATION ===== */
   /* ===== START 1B — CARD PICKER / USER CARD RULES ===== */
 function pickerHidePreview(){pickPreviewOk=false;for(const item of previewElements)item.outline.remove();previewElements=[];pickMatches=[];}
- function pickerClose(){overlayLayer.style.zIndex='1';pickSavedReadOnly=false;pickMode='idle';pickStage=0;pickThumbSelector=null;pickThumbElement=null;pickerShield?.remove();pickerShield=null;removePickerInputGuards();pickerHidePreview();pickOutline.style.display='none';picker?.remove();picker=null;pickTarget=null;pickerHoverTarget=null;pickMatches=[];pickCandidate=null;pickLevel=0;stagedRules=[];suggestedCandidate=null;skippedCandidates=new WeakSet();replaceExisting=false;}
+ function pickerClose(){try{hibReviewGuardRemove();}catch(_){}try{hibSimClear();}catch(_){}try{window.__HIB_TIMER_FREEZE__&&window.__HIB_TIMER_FREEZE__.set(false);}catch(_){}overlayLayer.style.zIndex='1';pickSavedReadOnly=false;pickMode='idle';pickStage=0;pickThumbSelector=null;pickThumbElement=null;pickerShield?.remove();pickerShield=null;removePickerInputGuards();pickerHidePreview();pickOutline.style.display='none';picker?.remove();picker=null;pickTarget=null;pickerHoverTarget=null;pickMatches=[];pickCandidate=null;pickLevel=0;stagedRules=[];suggestedCandidate=null;skippedCandidates=new WeakSet();replaceExisting=false;}
+
+ /* v3.1.196: manual thumbnail CSS specificity levels. */
+ let pickThumbLevels=[],pickThumbStep=0;
+
+ function pickerThumbnailClassLevels(el){
+  if(!el)return [];
+  const tag=el.tagName.toLowerCase();
+  const classes=[...el.classList].filter(c=>c&&c.length<120);
+  if(!classes.length)return [tag];
+
+  const state=/^(?:has-|is-|active$|selected$|hover$|focus$|loaded$|loading$|open$|opened$|hidden$|visible$|favou?rit(?:e|ed)$|bookmarked$|liked$)/i;
+  const generated=c=>/\d{3,}/.test(c)||/[:\[\]@]/.test(c);
+  const stable=classes.filter(c=>!state.test(c)&&!generated(c));
+
+  const matches=c=>{
+   try{return document.querySelectorAll(tag+'.'+CSS.escape(c)).length;}
+   catch(_){return 0;}
+  };
+
+  const base=stable.find(c=>matches(c)>=2)||stable[0]||classes[0];
+  const others=[
+   ...stable.filter(c=>c!==base),
+   ...classes.filter(c=>c!==base&&!stable.includes(c))
+  ];
+
+  const result=[];
+  let selector=tag+'.'+CSS.escape(base);
+  result.push(selector);
+
+  for(const c of others){
+   selector+='.'+CSS.escape(c);
+   result.push(selector);
+  }
+  return result;
+ }
+
+ 
+ function pickerManualThumbnailLevels(anchor){
+   if(!(anchor instanceof Element))return [];
+
+   const levels=[];
+   
+   
+
+   const segment=el=>{
+     const tag=el.tagName.toLowerCase();
+     const stable=[...el.classList].filter(c=>
+       c&&c.length<80&&
+       !/^(?:has-|is-|active$|selected$|hover$|focus$|loaded$|loading$)/i.test(c)&&
+       !/\d{3,}/.test(c)&&
+       !/[:\[\]@]/.test(c)
+     );
+
+     return tag+stable.slice(0,2)
+       .map(c=>'.'+CSS.escape(c)).join('');
+   };
+
+   for(let el=anchor,depth=0;
+       el&&el!==document.body&&
+       el!==document.documentElement&&depth<16;
+       el=el.parentElement,depth++){
+
+     if(el.closest(
+       '#hib-rc184-picker,#hib-rc163-overlay-layer,#hib-rc184-shield'
+     ))break;
+
+     const r=el.getBoundingClientRect();
+
+     /* Manual navigation must expose physical ancestry.
+        * Geometry and multi-card restrictions belong to
+        * validation, not navigation.
+        */
+
+     const own=segment(el);
+     const options=[];
+
+     if(el.parentElement)
+       options.push(segment(el.parentElement)+' > '+own);
+
+     options.push(own);
+
+     const scored=[];
+
+     for(const selector of [...new Set(options)]){
+       try{
+         if(!el.matches(selector))continue;
+
+         const matches=[...document.querySelectorAll(selector)];
+         if(matches.length>5000)continue;
+
+         let good=0,bad=0;
+
+         for(const m of matches){
+           const b=m.getBoundingClientRect();
+           if(b.width<12||b.height<12)continue;
+
+           const similar=
+             b.width>=r.width*.68&&b.width<=r.width*1.47&&
+             b.height>=r.height*.68&&b.height<=r.height*1.47;
+
+           if(similar)good++;
+           else bad++;
+         }
+
+         scored.push({
+           selector,
+           score:good*4-bad*7
+         });
+       }catch(_){}
+     }
+
+     scored.sort((a,b)=>b.score-a.score);
+
+     levels.push({
+       element:el,
+       selector:scored[0]?.selector||own
+     });
+   }
+
+   return levels;
+ }
+
  function pickerAncestors(){const arr=[];for(let el=pickTarget;el&&el!==document.body&&arr.length<16;el=el.parentElement)arr.push(el);return arr;}
  // RC199: the automatic inventory already resolves card boundaries. Prefer that
  // exact boundary, but reject a multi-card ancestor (grid/track/section).
@@ -611,7 +1325,7 @@ function pickerHidePreview(){pickPreviewOk=false;for(const item of previewElemen
   * also tried in a "stable" form without them. The selected element itself must match the winner. */
  function pickerCardCandidates(el){
   const tag=el.tagName.toLowerCase(),parent=el.parentElement,out=[];
-  const cls=(node,stable)=>[...node.classList].filter(x=>x&&x.length<120&&!/^(hover:|focus:|active:)/.test(x)&&(!stable||!/[:\[\]@]/.test(x))).map(x=>'.'+CSS.escape(x)).join('');
+  const cls=(node,stable)=>[...node.classList].filter(x=>x&&x.length<120&&!/^(hover:|focus:|active:)/.test(x)&&(!stable||(!/[:\[\]@]/.test(x)&&!/^(?:has-(?:parent|children)|favou?rit(?:e|ed)|is-favou?rit(?:e|ed)|bookmarked|liked|is-liked)$/i.test(x)))).map(x=>'.'+CSS.escape(x)).join('');
   const scope=stable=>parent?(parent.id?'#'+CSS.escape(parent.id):parent.tagName.toLowerCase()+cls(parent,stable)):'';
   for(const stable of [false,true]){
    const own=tag+cls(el,stable);
@@ -708,10 +1422,19 @@ function pickerButtons(){
   (!!picker.querySelector('#hibpick-video-block')?.checked!==pickerVideoOriginal);
 
  show('next',pickMode==='thumbnail'&&selected);
- show('back',pickMode==='card');
+ show('back',pickMode==='card'||pickMode==='thumbnail');   /* 3.1.134: Back also leaves the thumbnail stage (to the review of the saved card types) */
+ show('remove-type',(pickMode==='thumbnail'||pickMode==='review')&&pickRemoveRules.length>0);   /* 3.1.134: remove ONE saved card type */
+ show('select-similar',pickMode==='card'&&selected);   /* 3.1.137: add every card that looks the same to this card type */
+ show('undo-type',pickMode==='review'&&stagedRules.length>0);   /* 3.1.134: undo the last card type (saved or new) */
  show('save-card',pickMode==='card');
  show('up',manual&&selected);
  show('down',manual&&selected);
+  const upButton=picker.querySelector('[data-act="up"]');
+  const downButton=picker.querySelector('[data-act="down"]');
+  if(upButton)upButton.disabled=pickMode==='thumbnail'&&
+    pickThumbStep>=pickThumbLevels.length-1;
+  if(downButton)downButton.disabled=pickMode==='thumbnail'&&
+    pickThumbStep<=0;
  show('preview',true);
  show('add-type',true);
  show('skip',pickMode==='thumbnail'&&stagedRules.length>0);
@@ -725,12 +1448,61 @@ function pickerButtons(){
   add.style.cursor=add.disabled?'not-allowed':'pointer';
  }
 }
- function pickUpdate(){if(!picker||!pickTarget)return;pickLevel=Math.min(pickLevel,pickerMaxLevel());const el=pickerAncestors()[pickLevel];if(!el)return;positionOverlay(el,pickOutline);pickCandidate=pickMode==='card'&&pickThumbSelector?pickerBestCardSelector(el):pickerSelector(el);picker.querySelector('#hibpick-selector').textContent=pickCandidate;picker.querySelector('#hibpick-level').textContent='Selection '+(pickLevel+1)+' / '+pickerAncestors().length+' — '+el.tagName.toLowerCase();}
+ function pickUpdate(){
+
+  if(pickMode==='thumbnail'){
+   if(!pickThumbLevels.length)
+    pickThumbLevels=pickerManualThumbnailLevels(pickThumbElement);
+   if(!pickThumbLevels.length)return;
+
+   pickThumbStep=Math.max(0,Math.min(
+    pickThumbStep,pickThumbLevels.length-1
+   ));
+   const selectedLevel=pickThumbLevels[pickThumbStep];
+    if(!selectedLevel?.element?.isConnected)return;
+    pickThumbElement=selectedLevel.element;
+    pickTarget=selectedLevel.element;
+    pickThumbSelector=selectedLevel.selector;
+    pickLevel=0;
+   pickCandidate=pickThumbSelector;
+
+   positionOverlay(pickThumbElement,pickOutline);
+   picker.querySelector('#hibpick-selector').textContent=pickThumbSelector;
+   picker.querySelector('#hibpick-level').textContent=
+    'Thumbnail element '+(pickThumbStep+1)+' / '+
+    pickThumbLevels.length+' — '+pickThumbSelector;
+   return;
+  }
+
+if(!picker||!pickTarget)return;try{if(hibSimPending&&hibSimPending.key.split('|')[0]!==String(pickLevel))hibSimClear();}catch(_){}pickLevel=Math.min(pickLevel,pickerMaxLevel());const el=pickerAncestors()[pickLevel];if(!el)return;positionOverlay(el,pickOutline);if(pickSimilar&&pickMode==='card'&&pickSimilar.level===pickLevel){pickThumbSelector=pickSimilar.thumb;pickCandidate=pickSimilar.card;}else{if(pickSimilar){pickThumbSelector=pickSimilar.orig;pickSimilar=null;}pickCandidate=pickMode==='card'&&pickThumbSelector?pickerBestCardSelector(el):pickerSelector(el);}picker.querySelector('#hibpick-selector').textContent=pickCandidate;picker.querySelector('#hibpick-level').textContent='Selection '+(pickLevel+1)+' / '+pickerAncestors().length+' — '+el.tagName.toLowerCase();}
 function chooseElement(el){
  if(!(el instanceof Element)||
-    el.closest('#hib-rc184-picker,#hib-rc163-overlay-layer,#hib-rc184-shield'))
+    el.closest('#hib-rc184-picker,#hib-rc163-overlay-layer,#hib-rc184-shield')){
+  log('PICK_CLICK_REJECTED',{reason:'not-an-element-or-is-picker-ui'});
   return;
- if(pickMode!=='thumbnail')return;
+ }
+ if(pickMode==='review'){hibReviewSelect(el);return;}   /* 3.1.138: click a card that already exists to select its card type for removal */
+ if(pickMode!=='thumbnail'){log('PICK_CLICK_REJECTED',{reason:'pickMode-not-thumbnail',pickMode});return;}
+  /* RC thumbnail target normalization:
+   * Use one physical image within the clicked link or poster.
+   * Never substitute an entire multi-image card/container. */
+  if(!el.matches('img,video,canvas,picture')){
+   const link=el.closest('a[href]');
+   const poster=el.closest('.poster')||
+    link?.closest('.poster');
+   const scope=link||poster;
+   let images=scope?
+    [...scope.querySelectorAll('img')]:[];
+   if(!images.length&&poster)
+    images=[...poster.querySelectorAll('img')];
+   const usable=images.filter(img=>{
+    const r=img.getBoundingClientRect();
+    const cs=getComputedStyle(img);
+    return r.width>=40&&r.height>=40&&
+     cs.display!=='none'&&cs.visibility!=='hidden';
+   });
+   if(usable.length===1)el=usable[0];
+  }
 
  // No manual rule is needed for an automatically detected card.
  const automatic=inventory.some(r=>
@@ -745,41 +1517,58 @@ function chooseElement(el){
   }catch(_){return false;}
  });
 
- if(automatic||staged){
-  picker.querySelector('#hibpick-count').textContent=
-   'Already detected or configured. Select a missing card type.';
+ if(staged){
+  /* 3.1.134: the card belongs to a SAVED / staged card type: say which one and offer to remove just that type (before, only 'Clear Site Settings' could undo it) */
+  pickRemoveRules=stagedRules.filter(r=>{try{return !!el.closest(r.selector)||el.matches(r.selector)||!!el.querySelector(r.selector);}catch(_){return false;}});
+  picker.querySelector('#hibpick-count').textContent=pickRemoveRules.length?
+   'This card belongs to the saved card type '+pickRemoveRules.map(r=>r.selector).join(' , ').slice(0,160)+'. Press Undo card type to delete it (then Finish & Save Site), or choose a missing card type.':
+   'Already detected automatically. Select a missing card type.';
+  pickerButtons();
   return;
  }
 
  pickSavedReadOnly=false;
  pickThumbElement=el;
- pickThumbSelector=pickerBestThumbnailSelector(el);
+ pickThumbLevels=pickerManualThumbnailLevels(el);
+  pickThumbStep=0;
+  pickThumbSelector=pickThumbLevels[0]?.selector||
+    pickerBestThumbnailSelector(el);
  pickTarget=el;
  pickerHoverTarget=el;
  pickLevel=0;
  pickStage=1;
- pickOutline.style.border='2px dashed #ffd42a';
+ pickOutline.style.border='2px dashed #ff3030';
  pickUpdate();
  pickerButtons();
  previewPicker();
  pickerMessage(
-  'Thumbnail selected. Yellow outlines mark thumbnails. '+
+  'Thumbnail selected. Red outlines mark thumbnails. '+
   'Up/Down adjusts the level; Next enters card selection.'
  );
 }
  function pickerUnderlying(x,y){if(!pickerShield)return null;const oldShield=pickerShield.style.pointerEvents,oldOverlay=overlayLayer.style.pointerEvents;pickerShield.style.pointerEvents='none';overlayLayer.style.pointerEvents='none';let hit=null;
-  try{hit=document.elementsFromPoint(x,y).find(el=>el instanceof Element&&!el.closest('#hib-rc184-picker,#hib-rc163-overlay-layer,#hib-rc184-shield')&&el!==document.body&&el!==document.documentElement)||null;}
+  try{
+   const stack=document.elementsFromPoint(x,y).filter(el=>el instanceof Element&&!el.closest('#hib-rc184-picker,#hib-rc163-overlay-layer,#hib-rc184-shield')&&el!==document.body&&el!==document.documentElement);
+   /* HIB394_PICK_SKIP_ZERO_SIZE: a third-party ad script can leave a 0-size (or
+    * otherwise degenerate) overlay in front of the real card in the hit-test stack
+    * even though it is not visibly blocking anything; letting it win as "the element
+    * the user clicked" starts the picker on an unusable node instead of the real
+    * thumbnail right underneath it. Prefer the first element with real rendered size,
+    * but fall back to the old top-of-stack behavior if nothing in the stack has one. */
+   hit=stack.find(el=>{const r=el.getBoundingClientRect();return r.width>=4&&r.height>=4;})||stack[0]||null;
+  }
   finally{pickerShield.style.pointerEvents=oldShield;overlayLayer.style.pointerEvents=oldOverlay;}return hit;
  }
  function pickerTrack(e){if(!picker)return;const el=pickerUnderlying(e.clientX,e.clientY);if(!el)return;pickerHoverTarget=el;if(!pickTarget&&pickMode==='thumbnail')positionOverlay(el,pickOutline);}
  function pairsFor(rule){let cards=[],thumbs=[];
-  try{cards=[...document.querySelectorAll(rule.selector)].filter(card=>card.matches(rule.thumbnailSelector)||!!card.querySelector(rule.thumbnailSelector));
-   thumbs=[...document.querySelectorAll(rule.thumbnailSelector)].filter(el=>cards.some(card=>card===el||card.contains(el)));}catch(_){}
+  try{const cs=hibRuleCardSel(rule),ts=hibRuleThumbSel(rule);
+   cards=[...document.querySelectorAll(cs)].filter(card=>card.matches(ts)||!!card.querySelector(ts));
+   thumbs=[...document.querySelectorAll(ts)].filter(el=>cards.some(card=>card===el||card.contains(el)));}catch(_){}
   return {cards,thumbs};
  }
 /* Review: existing automatic/staged cards have both outlines.
- * Thumbnail stage: new manual type has yellow outlines only.
- * Card stage: new manual type has yellow and cyan outlines.
+ * Thumbnail stage: new manual type has red outlines only.
+ * Card stage: new manual type has red and cyan outlines.
  */
 function previewPicker(){
  if(!picker)return;
@@ -819,7 +1608,7 @@ function previewPicker(){
   for(const el of matched.cards.slice(0,PREVIEW_LIMIT))
    draw(el,'#00dfff',4);
   for(const el of matched.thumbs.slice(0,PREVIEW_LIMIT))
-   draw(el,'#ffd42a',2);
+   draw(el,'#ff3030',2);
  }
 
  // Existing automatic detection.
@@ -827,10 +1616,10 @@ function previewPicker(){
   if(!row.el?.isConnected||pickerMultiCard(row.el))continue;
   draw(row.el,'#00dfff',4);
   const img=row.el.querySelector('img');
-  if(img)draw(img,'#ffd42a',2);
+  if(img)draw(img,'#ff3030',2);
  }
 
- // The new manual type is yellow-only until Next is pressed.
+ // The new manual type is red-only until Next is pressed.
  if(pickThumbElement&&pickThumbSelector&&
     (pickMode==='thumbnail'||pickMode==='card')){
   let thumbs=[];
@@ -838,7 +1627,7 @@ function previewPicker(){
    thumbs=[...document.querySelectorAll(pickThumbSelector)];
   }catch(_){}
   for(const el of thumbs.slice(0,PREVIEW_LIMIT))
-   draw(el,'#ffd42a',2);
+   draw(el,'#ff3030',2);
 
   if(pickMode==='card'&&pickCandidate){
    const matched=pairsFor({
@@ -850,15 +1639,26 @@ function previewPicker(){
   }
  }
 
- pickPreviewOk=nt>0;
+ 
+  /* HIB 3.1.188: only red thumbnail preview borders become solid.
+   * Cyan physical-card outlines retain their existing style. */
+  for(const item of previewElements){
+    const border=item.outline?.style?.borderColor||'';
+    if(border==='#ff3030'||border==='rgb(255, 48, 48)'){
+      item.outline.style.setProperty(
+        'border','2px dashed #ff3030','important'
+      );
+    }
+  }
+pickPreviewOk=nt>0;
  picker.querySelector('#hibpick-count').textContent=
-  'Preview: '+nt+' thumbnails (yellow), '+nc+' cards (cyan).';
+  'Preview: '+nt+' thumbnails (red), '+nc+' cards (cyan).';
 }
 function nextPicker(){
  if(pickMode!=='thumbnail'||!pickThumbElement)return;
  pickMode='card';
  pickStage=2;
- pickLevel=Math.min(pickLevel+1,pickerMaxLevel());
+ pickLevel=Math.min(1,pickerMaxLevel());
  pickOutline.style.border='4px dashed #00dfff';
  pickUpdate();
  pickerButtons();
@@ -878,7 +1678,7 @@ function suggestNextType(){
  pickLevel=0;
  suggestedCandidate=null;
  pickerHoverTarget=null;
- pickOutline.style.border='2px dashed #ffd42a';
+ pickOutline.style.border='2px dashed #ff3030';
  pickOutline.style.display='none';
  if(pickerShield)pickerShield.style.pointerEvents='auto';
  pickerButtons();
@@ -886,11 +1686,153 @@ function suggestNextType(){
  picker.querySelector('#hibpick-level').textContent=
   'Add card type — Select thumbnail';
  pickerMessage(
-  'Choose an undetected thumbnail. '+
+  'Choose a thumbnail, including one detected incorrectly. '+
   'Use Up/Down to adjust; press Next for the card boundary.'
  );
 }
 
+/* 3.1.137 DUPLICATE TO SIMILAR CARDS (the idea and the selector rules come from Update Scanner Reborn's picker: "Duplicate to Similar Elements").
+ * After one card is chosen (card stage) the button builds ONE reusable selector from stable class names scoped to the nearest stable container (state / generated class names are ignored) for the card, and
+ * one for its thumbnail. First press = PREVIEW: every matching card gets an orange outline and the count is shown. Second press = CONFIRM: the selectors replace the single-card selectors, so the rule
+ * covers all similar cards; Save Card then keeps them as one card type. If no class-based selector fits, the cards are grouped by structure (same tag chain thumbnail -> card, similar size) and a selector LIST
+ * (a, b) is built. Up / Down, Cancel or Back start over. */
+const HIB_SIM_ATTR='data-hib-similar-preview';
+let hibSimStyle=null,hibSimPending=null;
+function hibSimClear(){try{document.querySelectorAll('['+HIB_SIM_ATTR+']').forEach(n=>n.removeAttribute(HIB_SIM_ATTR));}catch(_){}if(hibSimStyle){hibSimStyle.remove();hibSimStyle=null;}hibSimPending=null;const b=picker&&picker.querySelector('[data-act="select-similar"]');if(b)b.textContent='Duplicate to similar cards';}
+const hibStateWords=/(^|[-_])(active|current|selected|open|opened|show|shown|hover|focus|hidden|visible|loaded|loading|collapsed|expanded|is|has)([-_]|$)/i;
+const hibStableClass=n=>!!n&&n.length<=30&&!/\d{3,}/.test(n)&&!/^[a-f0-9]{8,}$/i.test(n)&&!hibStateWords.test(n);
+function hibSimilarFor(element){
+ if(!element||element.nodeType!==1)return null;
+ const segment=node=>{const cl=[...node.classList].filter(hibStableClass).slice(0,3);return cl.length?node.tagName.toLowerCase()+cl.map(c=>'.'+CSS.escape(c)).join(''):'';};
+ const leaf=segment(element);if(!leaf)return null;
+ const proposals=[];
+ for(let a=element.parentElement,d=0;a&&a!==document.body&&d<5;a=a.parentElement,d++){const s=segment(a);if(s&&!proposals.includes(s+' > '+leaf)){proposals.push(s+' > '+leaf);proposals.push(s+' '+leaf);}}
+ proposals.push(leaf);
+ for(const selector of proposals){
+  try{
+   const m=[...document.querySelectorAll(selector)].filter(n=>!n.closest('#hib-rc184-picker,#hib-rc163-overlay-layer,#hib-rc184-shield'));
+   if(m.length<2||m.length>400||!m.includes(element))continue;
+   if(m.some(a=>m.some(b=>a!==b&&a.contains(b))))continue;
+   return {selector,matches:m};
+  }catch(_){}
+ }
+ return null;
+}
+function hibSimilarStructural(C,T){
+ const chain=[];for(let x=T;x&&x!==C;x=x.parentElement)chain.push(x.tagName);chain.push(C.tagName);
+ const tr=T.getBoundingClientRect(),cr0=C.getBoundingClientRect();
+ const near=(r,ref)=>r.width>=ref.width*.55&&r.width<=ref.width*1.8&&r.height>=ref.height*.55&&r.height<=ref.height*1.8;
+ const cards=new Set(),thumbs=new Set();
+ for(const th of document.querySelectorAll(T.tagName.toLowerCase())){
+  if(th.closest('#hib-rc184-picker,#hib-rc163-overlay-layer,#hib-rc184-shield'))continue;
+  const r=th.getBoundingClientRect();if(r.width<12||r.height<12||!near(r,tr))continue;
+  let c=th,ok=true;
+  for(let i=0;i<chain.length-1;i++){c=c.parentElement;if(!c||c===document.body||c===document.documentElement||c.tagName!==chain[i+1]){ok=false;break;}}
+  if(!ok||pickerMultiCard(c))continue;
+  if(!near(c.getBoundingClientRect(),cr0))continue;
+  cards.add(c);thumbs.add(th);
+ }
+ cards.add(C);thumbs.add(T);
+ const sigOf=el=>el.tagName.toLowerCase()+[...el.classList].filter(hibStableClass).map(x=>'.'+CSS.escape(x)).join('');
+ const build=set=>{
+  const groups=new Map();
+  for(const e of set){const own=sigOf(e),par=e.parentElement?sigOf(e.parentElement):'';const k=own+'\u0001'+par;if(!groups.has(k))groups.set(k,{own,par,els:[]});groups.get(k).els.push(e);}
+  const parts=[];
+  for(const g of groups.values()){let chosen=g.own;for(const c of [g.par?g.par+' > '+g.own:'',g.own]){if(!c)continue;try{if(g.els.every(e=>e.matches(c))){chosen=c;break;}}catch(_){}}parts.push(chosen);}
+  return [...new Set(parts)].join(', ');
+ };
+ return {card:build(cards),thumb:build(thumbs)};
+}
+function selectSimilar(){
+ if(pickMode!=='card'||!pickTarget||!pickThumbElement||!picker)return;
+ const msg=x=>{picker.querySelector('#hibpick-count').textContent=x;};
+ const C=pickerAncestors()[pickLevel];
+ if(!C||!C.contains(pickThumbElement)){msg('Select a card first.');return;}
+ const T=pickThumbElement;
+ const key=pickLevel+'|'+(pickCandidate||'');
+ if(!hibSimPending||hibSimPending.key!==key){
+  hibSimClear();
+  let cardSel,thumbSel,how;
+  const cs=hibSimilarFor(C),ts=hibSimilarFor(T)||(pickThumbSelector?{selector:pickThumbSelector}:null);
+  if(cs&&ts&&pairsFor({selector:cs.selector,thumbnailSelector:ts.selector}).cards.length>=2){cardSel=cs.selector;thumbSel=ts.selector;how='stable classes';}
+  else{const st=hibSimilarStructural(C,T);cardSel=st.card;thumbSel=st.thumb;how='structure';}
+  const pr=pairsFor({selector:cardSel,thumbnailSelector:thumbSel});
+  if(pr.cards.length<2){msg('No safe similar selector found for this card. Adjust the selection with Up / Down.');return;}
+  hibSimStyle=document.createElement('style');
+  hibSimStyle.textContent='['+HIB_SIM_ATTR+']{outline:3px solid #ffba32 !important;outline-offset:-2px !important;}';
+  document.documentElement.appendChild(hibSimStyle);
+  for(const n of pr.cards)n.setAttribute(HIB_SIM_ATTR,'1');
+  const visible=pr.cards.filter(n=>{const r=n.getBoundingClientRect();return r.width>0&&r.height>0&&r.bottom>0&&r.right>0&&r.top<innerHeight&&r.left<innerWidth;}).length;
+  hibSimPending={key,card:cardSel,thumb:thumbSel,count:pr.cards.length};
+  const b=picker.querySelector('[data-act="select-similar"]');if(b)b.textContent='Confirm similar: '+pr.cards.length+' cards';
+  msg('Highlighted '+pr.cards.length+' similar cards in orange ('+visible+' visible, by '+how+'). Press Confirm to use one rule for all of them, then Save Card. Up / Down cancels.');
+  return;
+ }
+ const pend=hibSimPending;hibSimClear();
+ pickSimilar={level:pickLevel,card:pend.card,thumb:pend.thumb,orig:pickThumbSelector};
+ pickUpdate();pickerButtons();previewPicker();
+ msg('Similar cards selected ('+pend.count+'). Press Save Card to keep them as one card type.');
+ log('PICKER_SELECT_SIMILAR',{selector:pend.card,thumbnailSelector:pend.thumb,cards:pend.count});
+}
+function hibReviewSelect(el){
+ /* 3.1.138: in the review screen a click on a card selects the saved card type it belongs to; the Remove button then deletes that card type from the site's saved data. */
+ const msg=x=>{picker.querySelector('#hibpick-count').textContent=x;};
+ const hit=stagedRules.filter(r=>{try{return !!el.closest(r.selector)||el.matches(r.selector)||!!el.querySelector(r.selector);}catch(_){return false;}});
+ pickRemoveRules=hit;
+  if(!hit.length){
+   const auto=inventory.find(r=>
+    !r.manual&&r.el?.isConnected&&
+    (r.el===el||r.el.contains(el)));
+   if(auto){
+    const thumb=el.matches('img')?el:
+     auto.el.querySelector('.poster img, img');
+    const target=thumb&&auto.el.contains(thumb)?thumb:auto.el;
+    pickOutline.style.border='3px solid #ff3030';
+    positionOverlay(target,pickOutline);
+    msg('Automatically detected: '+auto.type+
+     '. Thumbnail: '+target.tagName.toLowerCase()+
+     '. Inspection only; no rule saved.');
+    log('PICKER_AUTO_CARD_INSPECTED',{
+     type:auto.type,url:auto.url,
+     thumbnail:target.tagName.toLowerCase()
+    });
+    pickerButtons();
+    return;
+   }
+   msg('Not a recognized card or saved card type.');
+   pickOutline.style.display='none';
+   pickerButtons();
+   return;
+  }
+ let card=null;try{card=el.closest(hit[0].selector)||(el.matches(hit[0].selector)?el:el.querySelector(hit[0].selector));}catch(_){}
+ if(card){pickOutline.style.border='3px solid #ff5a5a';positionOverlay(card,pickOutline);}
+ let n=0;try{n=document.querySelectorAll(hit.map(r=>r.selector).join(',')).length;}catch(_){}
+ msg('Selected the saved card type '+hit.map(r=>r.selector).join(' , ').slice(0,140)+' ('+n+' cards). Press Undo card type to delete it from this site\'s saved data.');
+ pickerButtons();
+}
+async function removeCardType(){
+ if(!pickRemoveRules.length)return;
+ const gone=new Set(pickRemoveRules.map(r=>r.selector));
+ if(!confirm('Undo (permanently remove) the saved card type\n'+[...gone].join('\n').slice(0,300)+'\n\nfrom the saved data of '+host+'? (Cards that are detected automatically stay.)'))return;
+ try{
+  const data=await browser.storage.local.get([LEARN_KEY]);const all={...(data[LEARN_KEY]||{})};
+  const remaining=(Array.isArray(all[host])?all[host]:[]).filter(x=>!gone.has(x.selector));
+  if(remaining.length)all[host]=remaining;else delete all[host];
+  await browser.storage.local.set({[LEARN_KEY]:all});
+ }catch(e){picker.querySelector('#hibpick-count').textContent='Could not remove the card type: '+String(e.message||e);return;}
+ stagedRules=stagedRules.filter(r=>!gone.has(r.selector));pickRemoveRules=[];
+ learnedRules=learnedRules.filter(r=>!gone.has(r.selector));
+ log('PICKER_RULE_REMOVED',{selectors:[...gone]});
+ try{scan();}catch(_){}
+ pickerReturnToReview();
+ pickerMessage('Card type undone and removed from the saved site data ('+[...gone].join(' , ').slice(0,120)+').');
+}
+function undoCardType(){
+ if(!stagedRules.length)return;
+ const r=stagedRules.pop();replaceExisting=true;pickRemoveRules=[];
+ log('PICKER_RULE_UNDONE',{selector:r.selector});pickerReturnToReview();
+ pickerMessage('Undone: the last card type ('+String(r.selector).slice(0,120)+'). Press Finish & Save Site to keep the change.');
+}
 function addCardType(){
  if(pickMode!=='review')return;
  pickSavedReadOnly=false;
@@ -898,7 +1840,7 @@ function addCardType(){
 }
 
 function pickerReturnToReview(){
- pickMode='review';
+ pickSimilar=null;try{hibSimClear();}catch(_){}pickRemoveRules=[];pickMode='review';
  pickStage=0;
  pickSavedReadOnly=true;
  pickTarget=null;
@@ -940,7 +1882,9 @@ function pickerReturnToReview(){
   log('SITE_CARD_CLEAR_CLICK_RECEIVED',{host});
   const approved=await new Promise(resolve=>{
    if(!picker?.isConnected){resolve(false);return;}
-   picker.querySelector('#hib-reset-confirm')?.remove();
+   /* 3.1.121 (from 3.1.80): the confirm box used to be added at the BOTTOM of a long panel, out of sight, and every extra click on Clear removed it and made a new one. Now: one box, placed at the TOP and scrolled into view; another click just flashes it. */
+   const already=picker.querySelector('#hib-reset-confirm');
+   if(already){try{already.scrollIntoView({block:'center'});already.style.outline='3px solid #fff';setTimeout(()=>{already.style.outline='';},700);}catch(_){}resolve(false);return;}
    const confirmBox=document.createElement('div');confirmBox.id='hib-reset-confirm';
    Object.assign(confirmBox.style,{display:'block',padding:'10px',margin:'10px 0',background:'#253449',border:'1px solid #f5c66a',borderRadius:'5px'});
    const message=document.createElement('div');
@@ -950,7 +1894,7 @@ function pickerReturnToReview(){
    const finish=value=>{confirmBox.remove();resolve(value);};
    yes.addEventListener('click',e=>{e.stopPropagation();finish(true)});
    no.addEventListener('click',e=>{e.stopPropagation();finish(false)});
-   confirmBox.append(message,yes,no);picker.appendChild(confirmBox);
+   confirmBox.append(message,yes,no);picker.insertBefore(confirmBox,picker.firstChild);try{picker.scrollTop=0;confirmBox.scrollIntoView({block:'center'});}catch(_){}
    pickerMessage('RESET REQUESTED — choose Confirm Clear All or Cancel Reset.');
   });
   if(!approved){log('SITE_CARD_RESET_CANCELLED',{host});return;}
@@ -990,9 +1934,85 @@ function pickerReturnToReview(){
   pickMode='review';pickStage=3;pickSavedReadOnly=true;pickerMessage('Existing card settings loaded ('+stagedRules.length+' type(s)). Click Preview to inspect them, Find / Add Card Type to teach a missing layout, or Clear Site Settings to replace all rules.');
   picker.querySelector('#hibpick-level').textContent='Saved site configuration';picker.querySelector('#hibpick-count').textContent='Preview is read-only. Existing rules remain unchanged.';pickerButtons();return true;
  }
- function startPicker(){if(picker)return {ok:true};overlayLayer.style.zIndex='2147483646';inspectMode=false;clearHover();picker=document.createElement('div');picker.id='hib-rc184-picker';
+ function startPicker(){if(picker)return {ok:true};try{hibReviewGuardInstall();}catch(_){}try{window.__HIB_TIMER_FREEZE__&&window.__HIB_TIMER_FREEZE__.set(true,true);}catch(_){}overlayLayer.style.zIndex='2147483646';inspectMode=false;clearHover();picker=document.createElement('div');picker.id='hib-rc184-picker';
   Object.assign(picker.style,{all:'initial',display:'block',position:'fixed',right:'15px',bottom:'15px',width:'min(390px, calc(100vw - 30px))',maxHeight:'calc(100dvh - 30px)',overflowY:'auto',overflowX:'hidden',overscrollBehavior:'contain',boxSizing:'border-box',padding:'12px',background:'#152333',color:'#fff',border:'1px solid #46dbfe',borderRadius:'8px',zIndex:'2147483647',font:'13px/1.45 system-ui,sans-serif',boxShadow:'0 3px 25px #0009'});
-  picker.innerHTML='<b>HIB RC237 — Site Card Settings</b><p id="hibpick-instructions">Click a thumbnail image to begin. Existing site rules load automatically.</p><div id="hibpick-level">Stage 1 / 2 — Thumbnail</div><code id="hibpick-selector" style="display:block;white-space:normal;word-break:break-all;margin:8px 0"></code><div id="hibpick-count"></div><label style="display:block;margin:8px 0"><input type="checkbox" id="hibpick-dedupe"> Block duplicate video links automatically (match by title, site-wide)</label><label style="display:block;margin:8px 0"><input type="checkbox" id="hibpick-video-block"> Block real video playback inside gallery thumbnails (site-wide)</label><button data-act="up">Up</button> <button data-act="down">Down</button> <button data-act="back">Back</button> <button data-act="next">Next</button> <button data-act="preview">Preview Detected Cards</button> <button data-act="add-type">Find / Add Card Type</button> <button data-act="save-card">Save Card</button> <button data-act="skip">Skip This Type</button> <button data-act="finish">Finish &amp; Save Site</button> <button data-act="cancel">Cancel</button> <button data-act="reset">Clear Site Settings</button>';
+  picker.innerHTML='<b>HIB RC237 — Site Card Settings</b><p id="hibpick-instructions">Click a thumbnail image to begin. Existing site rules load automatically.</p><div id="hibpick-level">Stage 1 / 2 — Thumbnail</div><code id="hibpick-selector" style="display:block;white-space:normal;word-break:break-all;margin:8px 0"></code><div id="hibpick-count"></div><label style="display:block;margin:8px 0"><input type="checkbox" id="hibpick-dedupe"> Block duplicate video links automatically (match by title, site-wide)</label><label style="display:block;margin:8px 0"><input type="checkbox" id="hibpick-video-block"> Block real video playback inside gallery thumbnails (site-wide)</label><button data-act="up">Up</button> <button data-act="down">Down</button> <button data-act="back">Back</button> <button data-act="next">Next</button> <button data-act="preview">Preview Detected Cards</button> <button data-act="add-type">Find / Add Card Type</button> <button data-act="save-card">Save Card</button> <button data-act="skip">Skip This Type</button> <button data-act="finish">Finish &amp; Save Site</button> <button data-act="cancel">Cancel</button> <button data-act="select-similar" style="display:none">Duplicate to similar cards</button><button data-act="remove-type" style="display:none">Undo card type</button><button data-act="reset">Clear Site Settings</button>';
+   /* 3.1.131 (from RC547 / 3.1.47): draggable Site Card Settings title bar. */
+   {
+    const title=picker.querySelector('b');
+    if(!title)throw Error('3.1.131 (from RC547 / 3.1.47): title missing');
+
+    title.style.setProperty('cursor','move','important');
+    title.style.setProperty('user-select','none','important');
+    title.style.setProperty('touch-action','none','important');
+    title.title='Drag to move Site Card Settings';
+
+    let dragging=null;
+    const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+
+    title.addEventListener('pointerdown',e=>{
+     if(e.button!==0)return;
+
+     const r=picker.getBoundingClientRect();
+
+     dragging={
+      id:e.pointerId,
+      dx:e.clientX-r.left,
+      dy:e.clientY-r.top
+     };
+
+     picker.style.setProperty('right','auto','important');
+     picker.style.setProperty('bottom','auto','important');
+     picker.style.setProperty('left',r.left+'px','important');
+     picker.style.setProperty('top',r.top+'px','important');
+
+     try{title.setPointerCapture(e.pointerId);}catch(_){}
+     e.preventDefault();
+    });
+
+    title.addEventListener('pointermove',e=>{
+     if(!dragging||e.pointerId!==dragging.id||
+        !picker.isConnected)return;
+
+     const x=clamp(
+      e.clientX-dragging.dx,
+      0,Math.max(0,innerWidth-picker.offsetWidth)
+     );
+
+     const y=clamp(
+      e.clientY-dragging.dy,
+      0,Math.max(0,innerHeight-picker.offsetHeight)
+     );
+
+     picker.style.setProperty('left',x+'px','important');
+     picker.style.setProperty('top',y+'px','important');
+    });
+
+    const finish=e=>{
+     if(dragging&&e.pointerId===dragging.id)
+      dragging=null;
+    };
+
+    title.addEventListener('pointerup',finish);
+    title.addEventListener('pointercancel',finish);
+    title.addEventListener('lostpointercapture',finish);
+
+    window.addEventListener('resize',()=>{
+     if(!picker?.isConnected||!picker.style.left)return;
+     const r=picker.getBoundingClientRect();
+
+     picker.style.setProperty(
+      'left',
+      clamp(r.left,0,Math.max(0,innerWidth-r.width))+'px',
+      'important'
+     );
+     picker.style.setProperty(
+      'top',
+      clamp(r.top,0,Math.max(0,innerHeight-r.height))+'px',
+      'important'
+     );
+    });
+   }
   // RC229: The host site's CSS must never reposition or overlap picker children.
   // Use a scoped stylesheet instead of trusting host b/p/label/button typography.
   const pickerCss=document.createElement('style');pickerCss.textContent=`
@@ -1020,12 +2040,39 @@ function pickerReturnToReview(){
    }else if(btn.dataset.hibPressed){btn.style.backgroundColor='#34455d';delete btn.dataset.hibPressed;}
   }
   for(const ev of ['pointerdown','pointerup','pointercancel','pointerleave','keydown','keyup'])picker.addEventListener(ev,pressFeedback);
+
+   /* Manual thumbnail Up/Down navigates physical DOM elements. */
+   picker.addEventListener('click',e=>{
+    const btn=e.target instanceof Element?
+     e.target.closest('button[data-act]'):null;
+
+    if(!btn||!picker.contains(btn)||
+       pickMode!=='thumbnail'||!pickThumbElement)return;
+
+    const action=btn.dataset.act;
+    if(action!=='up'&&action!=='down')return;
+
+    e.preventDefault();
+    e.stopImmediatePropagation();
+
+    if(btn.disabled)return;
+
+    pickThumbStep=Math.max(0,Math.min(
+     Math.max(0,pickThumbLevels.length-1),
+     pickThumbStep+(action==='up'?1:-1)
+    ));
+
+    pickUpdate();
+    pickerButtons();
+    previewPicker();
+   },true);
+
   picker.addEventListener('click',e=>{
    const btn=e.target instanceof Element?e.target.closest('button[data-act]'):null;
    if(btn&&picker.contains(btn)){btn.style.backgroundColor='#172435';
     setTimeout(()=>{if(btn.isConnected&&!btn.disabled){btn.style.backgroundColor='#34455d';delete btn.dataset.hibPressed;}},140);}
   },true);
-  picker.addEventListener('click',e=>{const target=e.target instanceof Element?e.target.closest('button[data-act]'):null;const a=target?.dataset?.act;if(!a||!picker.contains(target))return;e.stopPropagation();const preservedScroll=picker.scrollTop;const preservePosition=['up','down','next','back','preview','add-type'].includes(a);try{if(a==='cancel'){if(pickMode==='review')pickerClose();else pickerReturnToReview();}else if(a==='next')nextPicker();else if(a==='back'&&pickMode==='card'){pickMode='thumbnail';pickStage=1;pickOutline.style.border='2px dashed #ffd42a';pickUpdate();pickerButtons();previewPicker();pickerMessage('Thumbnail stage restored. Press Next when ready.');}
+  picker.addEventListener('click',e=>{const target=e.target instanceof Element?e.target.closest('button[data-act]'):null;const a=target?.dataset?.act;if(!a||!picker.contains(target))return;e.stopPropagation();const preservedScroll=picker.scrollTop;const preservePosition=['up','down','next','back','preview','add-type','remove-type','undo-type','select-similar'].includes(a);try{if(a==='cancel'){if(pickMode==='review')pickerClose();else pickerReturnToReview();}else if(a==='next')nextPicker();else if(a==='select-similar')selectSimilar();else if(a==='remove-type')removeCardType();else if(a==='undo-type')undoCardType();else if(a==='back'&&pickMode==='thumbnail'){pickerReturnToReview();}else if(a==='back'&&pickMode==='card'){pickMode='thumbnail';pickStage=1;pickOutline.style.border='2px dashed #ff3030';pickUpdate();pickerButtons();previewPicker();pickerMessage('Thumbnail stage restored. Press Next when ready.');}
    else if(a==='up'&&(pickMode==='card'||(pickMode==='thumbnail'&&pickThumbElement))){pickLevel=Math.min(pickLevel+1,pickerMaxLevel());if(!pickerMultiCard(pickerAncestors()[pickLevel]))pickerRememberedCardLevel=pickLevel;pickerHidePreview();pickUpdate();previewPicker();}
    else if(a==='down'&&(pickMode==='card'||(pickMode==='thumbnail'&&pickThumbElement))){pickLevel=Math.max(0,pickLevel-1);pickerRememberedCardLevel=pickLevel;pickerHidePreview();pickUpdate();previewPicker();}
    else if(a==='preview')previewPicker();else if(a==='add-type'&&pickMode==='review')addCardType();else if(a==='save-card')saveCard();else if(a==='skip'){if(suggestedCandidate)skippedCandidates.add(suggestedCandidate);suggestNextType();}
@@ -1059,14 +2106,14 @@ async function loadLearned(){try{const v=await browser.storage.local.get([LEARN_
 function scheduleScan(){if(!enabled)return;if(refreshTimer)return;refreshTimer=setTimeout(()=>{refreshTimer=null;if(!enabled)return;scan();releaseDecorativeOverlays();},350);}
  async function refreshGate(){try{const value=await browser.runtime.sendMessage({type:'hib-rc153-read-activation',host});const next=!!value.effectiveVideoEnabled;
   if(next!==enabled){enabled=next;clearHover();log('SCANNER_ACTIVATION',{enabled,source:value.activationSource});}
-  gate=value;if(enabled)scheduleScan();else{clearTimeout(refreshTimer);refreshTimer=null;inventory=[];lastInventorySignature='';}
+  gate=value;if(enabled)scheduleScan();else{clearTimeout(refreshTimer);refreshTimer=null;inventory=[];lastInventorySignature='';syncFrameCaptures();}
  }catch(e){log('ACTIVATION_ERROR',String(e));}}
  function captureInfo(){const root=document.documentElement;const h=Math.max(root.scrollHeight,document.body?.scrollHeight||0),w=Math.max(root.scrollWidth,document.body?.scrollWidth||0);
   const groups=new Map();for(const r of inventory){const section=sectionOf(r.el);groups.set(section,(groups.get(section)||0)+1);}
   return {imageQualityTraces:[...(window.__HIB_IMAGE_QUALITY_TRACES__||[])],document:{width:w,height:h,viewportWidth:innerWidth,viewportHeight:innerHeight,scrollX,scrollY,devicePixelRatio:devicePixelRatio||1},sections:[...groups].map(([name,count])=>({name,count})),changes:changeHistory,
-   cards:inventory.map((r,i)=>{const b=r.el.getBoundingClientRect();return {index:i+1,type:r.type,title:r.title,url:r.url,section:sectionOf(r.el),domId:domId(r.el),rect:{x:Math.round(b.left+scrollX),y:Math.round(b.top+scrollY),width:Math.round(b.width),height:Math.round(b.height)}};})};}
+   cards:inventory.map((r,i)=>{const b=r.el.getBoundingClientRect();return {index:i+1,type:r.type,title:r.title,url:r.url,section:sectionOf(r.el),domId:domId(r.el),rect:{x:Math.round(b.left+scrollX),y:Math.round(b.top+scrollY),width:Math.round(b.width),height:Math.round(b.height)},...(r.manual?{html:manualDebugHTML(r.el)}:{})};})};}
 function snapshot(){const counts={};for(const fam of families)counts[fam.type]=inventory.filter(r=>r.type===fam.type).length;if(postFix)counts['Post cards (other)']=inventory.filter(r=>r.type==='Post cards (other)').length;counts['Learned cards']=inventory.filter(r=>r.type==='Learned cards').length;counts['Auto detected']=inventory.filter(r=>!r.manual).length;counts['Manual detected']=inventory.filter(r=>!!r.manual).length;counts['Total unique cards']=inventory.length;
-  return {imageQualityTraces:[...(window.__HIB_IMAGE_QUALITY_TRACES__||[])],alive:true,version:'RC227',lastSiteReset,host,postFix,postCandidates:document.querySelectorAll('[id^="post-"],.post').length,url:location.href,enabled,gate,counts,total:inventory.length,hovered:hovered?{type:hovered.type,url:hovered.url,title:hovered.title}:null,lastSelected,serial,events:[...events],cards:inventory.map(r=>({type:r.type,url:r.url,title:r.title,visible:r.visible}))};}
+  return {imageQualityTraces:[...(window.__HIB_IMAGE_QUALITY_TRACES__||[])],alive:true,version:'RC227',lastSiteReset,host,postFix,postCandidates:document.querySelectorAll('[id^="post-"],.post').length,url:location.href,enabled,gate,counts,total:inventory.length,hovered:hovered?{type:hovered.type,url:hovered.url,title:hovered.title,...(hovered.manual?{html:manualDebugHTML(hovered.el)}:{})}:null,lastSelected,serial,events:[...events],cards:inventory.map(r=>({type:r.type,url:r.url,title:r.title,visible:r.visible,...(r.manual?{html:manualDebugHTML(r.el)}:{})}))};}
  browser.runtime.onMessage.addListener(msg=>{
   if(msg?.type==='hib-rc186-start-picker')return Promise.resolve(startPicker());
   if(msg?.type==='hib-rc186-cancel-picker'){pickerClose();return Promise.resolve({ok:true});}
@@ -1115,9 +2162,12 @@ function galleryVideoCard(video){
  // STAGE 1 / CARD DETECTION — FINAL VERIFIED MODULE INTERFACE.
  // Read-only access for subsequent stages; no image/network/popup logic here.
  // The card detector owns selection, layout learning, duplicates, and boundaries.
+ const freshUrl=row=>{if(!row||!row.dyn||!row.el||!row.el.isConnected)return row&&row.url;try{return urlOf(row.el)||row.el.closest('a[href]')?.href||dataUrlOf(row.el)||row.url;}catch(_){return row.url;}};
+ const freshTitle=row=>{if(!row||!row.dyn||!row.el||!row.el.isConnected)return row&&row.title;try{return cardTitle(row.el)||row.title;}catch(_){return row.title;}};
  window.__HIB_CARD_STAGE_1__ = Object.freeze({
-  cardAtPoint(x,y){if(!enabled||picker)return null;const row=cardAtPoint(x,y);return row?{element:row.el,url:row.url,title:row.title,type:row.type}:null;},
-  cardFromElement(el){if(!enabled||picker)return null;const row=relevant(el);return row?{element:row.el,url:row.url,title:row.title,type:row.type}:null;},
+  /* 3.1.135: a saved card type (e.g. a spotlight carousel) shows a different video every few seconds: its address and title are read again each time the card is used */
+  cardAtPoint(x,y){if(!enabled||picker)return null;const row=cardAtPoint(x,y);return row?{element:row.el,url:freshUrl(row),title:freshTitle(row),type:row.type}:null;},
+  cardFromElement(el){if(!enabled||picker)return null;const row=relevant(el);return row?{element:row.el,url:freshUrl(row),title:freshTitle(row),type:row.type}:null;},
   visibleCards(){if(!enabled||picker)return [];const out=[];for(const r of inventory){if(!r.el||!r.el.isConnected)continue;const b=r.el.getBoundingClientRect();if(b.width<40||b.height<40||b.bottom<0||b.top>innerHeight||b.right<0||b.left>innerWidth)continue;out.push({element:r.el,url:r.url,title:r.title,type:r.type});if(out.length>=400)break;}return out;},   // RC453: every card in the viewport (any thumbnail kind), for the passive mark pass
   galleryBlocked(){return siteVideoBlock===true;}   // RC432: the site's "Block real video playback inside gallery thumbnails" choice (read by preview_freeze.js)
  });
@@ -1140,7 +2190,13 @@ function galleryVideoCard(video){
  // RC239.1 SAFETY: no unconditional overlay mutation during startup.
  // Only scheduleScan() may run releaseDecorativeOverlays(), after activation.
 
- observer=new MutationObserver(scheduleScan);observer.observe(document.documentElement,{subtree:true,childList:true});
+ observer = new MutationObserver(() => {
+    if (document.getElementById('hib-v285-native-gallery'))
+      clearHover();
+    scheduleScan();
+  });
+  observer.observe(document.documentElement,
+    {subtree:true, childList:true});
  browser.storage.onChanged.addListener((change,area)=>{if(area==='local'){if(POST_LAYOUT_KEY in change)loadPostFix();if(LEARN_KEY in change||DEDUPE_KEY in change||VIDEO_BLOCK_KEY in change)loadLearned();if(['enabledSites','siteMediaModes','hibRc139ScanVideoHosts'].some(k=>k in change))refreshGate();}});
  window.addEventListener('pagehide',clearHover);loadPostFix();loadLearned();refreshGate();if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',scheduleScan,{once:true});
 })();
