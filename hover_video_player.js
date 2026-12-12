@@ -608,11 +608,11 @@
   let alive=true;
   const subs={};
   const subsTask=Promise.race([browser.runtime.sendMessage({type:'hib-rc332-get-subs',url:media.source,page:media.destination}),new Promise(r=>setTimeout(()=>r(null),25000))]).then(r=>{if(r&&r.ok&&(r.text||r.url||(r.tracks&&r.tracks.length))){Object.assign(subs,{text:r.text,label:r.label,format:r.format,url:r.url,tracks:r.tracks||[],fonts:r.fonts||[]});window.dispatchEvent(new CustomEvent('hib-animeid-subtitles-ready',{detail:{media:new URL(media.source).href}}));}}).catch(()=>{});
-  let deadWhy='';
+  let deadWhy='',checkHttp=null;
   if(media.stale||hibAdLikeSource(media.source)){alive=false;if(hibAdLikeSource(media.source))hibOpenTrace('OPEN_AD_SOURCE_DROPPED',{src:String(media.source).slice(-80)});}   // RC465: its address has run out (short-lived signature): go straight to the fresh scan below
-  else try{const r=await browser.runtime.sendMessage({type:'hib-rc326-verify-url',url:media.source,referrer:media.referrer||media.destination});alive=!(r&&r.alive===false);deadWhy=(r&&r.reason)||'';if(r&&r.alive===null)hibToast('could not check the address in time - opening it anyway');}catch(_){alive=false;}   /* 3.1.53: an inconclusive check (slow answer, no reply) is NOT a dead address (the background says so itself, RC450); it used to drop the saved entry and the minus and start a rescan that never opened */
+  else try{const r=await browser.runtime.sendMessage({type:'hib-rc326-verify-url',url:media.source,referrer:media.referrer||media.destination});alive=!(r&&r.alive===false);deadWhy=(r&&r.reason)||'';checkHttp=r&&r.status!=null?r.status:null;if(!alive&&!deadWhy&&checkHttp)deadWhy='HTTP '+checkHttp;if(r&&r.alive===null)hibToast('could not check the address in time - opening it anyway');}catch(_){alive=false;}   /* 3.1.53: an inconclusive check (slow answer, no reply) is NOT a dead address (the background says so itself, RC450); it used to drop the saved entry and the minus and start a rescan that never opened */
   void subsTask;
-  hibOpenTrace('OPEN_VERIFIED',{alive});
+  hibOpenTrace('OPEN_VERIFIED',{alive,http:checkHttp,why:deadWhy||undefined});
   hibOpening=false;
   if(!alive)hibToast('the saved address did not answer'+(deadWhy?' ('+deadWhy+')':'')+' - looking for the video again');
   if(!card?.element?.isConnected){spinnerLock=false;clearSpinner(true);return;}
@@ -1365,6 +1365,9 @@ const hibVideoDiag=(event,detail={})=>{
   });
   function hibRC278RightClick(event) {
     if(event.button!==2)return;
+    /* HIB395_VIEWER_OWNS_RIGHT_CLICK: while HIB's image viewer is open every right-click is the viewer's (reset zoom / close). The card under the pointer is
+     * found by screen position, so the card BEHIND the viewer used to match and its video opened in place of the zoom reset. */
+    if(document.querySelector('[data-hib-shared-viewer="1"]'))return;
     try{window.__HIB_HOVER_VIDEO__?.peek?.(event);}catch(_){}
     /* HIB 3.1.54: on a page's own <video controls> player Firefox does not send the pointerdown / mousedown of a right-click (the built-in controls take it); only the contextmenu event arrives. The open
      * is started from that event when no pointerdown claimed the click a moment ago, so a right-click on a verified plain video opens the HIB player like one on a thumbnail. */

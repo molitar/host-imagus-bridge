@@ -8,7 +8,7 @@
  const sieveKey='hibSieveDefinitionsV1';
  const sieveStatus=m=>{$('sieveStatus').textContent=m;};
  /* HIB394_SIEVE_FIELD_ALLOWLIST: checked against a real export of 847 current Imagus Reborn
-  * sieves (C:\Renamers\SMH Merger\Imagus_2026.11.15.zip) - 'loop' (105 sieves), 'useimg' (63)
+  * sieves (an Imagus sieve export, 2026-11-15) - 'loop' (105 sieves), 'useimg' (63)
   * and 'dc' (16) are genuinely used and were missing here, so importing any of those sieves
   * was rejected outright; 'use' never appears in any real sieve (0 matches) and was likely a
   * typo for 'useimg' - left in place since keeping an unused field costs nothing, but it is

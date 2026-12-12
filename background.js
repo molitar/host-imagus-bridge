@@ -1069,6 +1069,24 @@ async function hibRc297RangeOk(url){
 }
 
 /* 3.1.115: one tiny range request that answers from the response HEADERS only (no video data is waited for): is this address a real video file, and how big is it? */
+/* HIB395_UNPLAYED_FILE_MUST_ANSWER: false = alive or unknown; {status} = the file does not answer (404/410 or a web page), also with the frame as Referer. */
+async function hibUnplayedFileDead(url,frame){
+ const once=async()=>{const c=new AbortController();const t=setTimeout(()=>c.abort(),3000);
+  try{const r=await fetch(url,{headers:{Range:'bytes=0-0'},cache:'no-store',signal:c.signal});clearTimeout(t);const ct=(r.headers.get('content-type')||'').toLowerCase();try{if(r.body)r.body.cancel();}catch(_){}return {status:r.status,html:/text[/]html/.test(ct)};}
+  catch(_){clearTimeout(t);return null;}};
+ const dead=x=>x&&([404,410].includes(x.status)||((x.status===200||x.status===206)&&x.html));
+ const r=await once();
+ if(!dead(r))return false;
+ try{const f=new URL(frame);const u=new URL(url);
+  if(f.protocol==='https:'&&u.protocol==='https:'&&!hib101MediaOriginHints.has(u.href)){
+   hib101MediaOriginHints.set(u.href,{referrer:f.href,until:Date.now()+30*60*1000,source:'dead-check',needsReferer:true});hibRefererSync();
+   const r2=await once();
+   if(r2&&!dead(r2))return false;            // it needed the Referer: keep the hint for the player
+   hib101MediaOriginHints.delete(u.href);hibRefererSync();
+   if(!r2)return false;
+  }}catch(_){}
+ return {status:r.status};
+}
 async function hibFastProbe(url){
  try{const c=new AbortController();const to=setTimeout(()=>c.abort(),2500);
   const r=await fetch(url,{headers:{Range:'bytes=0-0'},cache:'no-store',signal:c.signal});clearTimeout(to);
@@ -1171,8 +1189,24 @@ const hibRc133ResolveMedia=(msg,sender)=>{
    const hibIsEpisode=u=>{try{const x=new URL(u),t=new URL(target.href);const np=q=>q.pathname.replace(/[/]+$/,'');return x.origin===t.origin&&np(x)===np(t)&&x.search===t.search;}catch(_){return false;}};
    const hibKillStray=(tabId,why)=>{console.info('[HIB RC346]',{status:'STRAY_EPISODE_TAB_CLOSED',why});browser.tabs.remove(tabId).catch(()=>{});
    };
-   hibStrayUpd=(tabId,change,tab)=>{if(tabId===probe||!change.url||tabId===priorTab||hibScanProbes.has(tabId))return;if(popup&&tab.windowId===popup.id)return;if(hibIsEpisode(change.url))hibKillStray(tabId,'updated');};
-   hibStrayAct=a=>{if(a.tabId===probe||a.tabId===priorTab||hibScanProbes.has(a.tabId))return;browser.tabs.get(a.tabId).then(t=>{if(popup&&t.windowId===popup.id)return;if(hibIsEpisode(t.url||''))hibKillStray(a.tabId,'activated');}).catch(()=>{});};
+   /* HIB395_SCAN_TAB_HIJACK: an advert on the scanned page can send the SCAN TAB itself to another site ("tab-under": the page loads the advertised site in
+    * its own tab instead of a new one) and the browser can bring that tab to the front. Seen on one site: every hover left partner-site tabs next to the
+    * user's tab and dragged the user to them. Generic, any site: (1) the scan tab is never left in front - the user's own tab is shown again; (2) after the
+    * episode page has loaded, a top-level move of the scan tab to another site is undone once (the episode is loaded again). */
+   let hibProbeLoaded=false,hibProbeReverted=false;
+   const hibDom=h=>String(h||'').split('.').slice(-2).join('.');
+   const hibProbeUpd=(tabId,change)=>{
+    if(tabId!==probe)return;
+    if(change.status==='complete')hibProbeLoaded=true;
+    if(!change.url||!hibProbeLoaded)return;
+    try{const u=new URL(change.url);if(!/^https?:$/.test(u.protocol)||hibDom(u.hostname)===hibDom(target.hostname))return;
+     console.info('[HIB RC346]',{status:'SCAN_TAB_HIJACKED',to:u.hostname,reverted:!hibProbeReverted});
+     if(!hibProbeReverted){hibProbeReverted=true;hibProbeLoaded=false;browser.tabs.update(probe,{url:target.href}).catch(()=>{});}
+    }catch(_){}
+   };
+   hibStrayUpd=(tabId,change,tab)=>{if(tabId===probe){hibProbeUpd(tabId,change);return;}if(!change.url||tabId===priorTab||hibScanProbes.has(tabId))return;if(popup&&tab.windowId===popup.id)return;if(hibIsEpisode(change.url))hibKillStray(tabId,'updated');};
+   hibStrayAct=a=>{if(a.tabId===probe&&popup?.isTab&&Number.isInteger(priorTab)&&a.previousTabId!==undefined){console.info('[HIB RC346]',{status:'SCAN_TAB_FOCUS_RETURNED'});browser.tabs.update(priorTab,{active:true}).catch(()=>{});return;}
+    if(a.tabId===probe||a.tabId===priorTab||hibScanProbes.has(a.tabId))return;browser.tabs.get(a.tabId).then(t=>{if(popup&&t.windowId===popup.id)return;if(hibIsEpisode(t.url||''))hibKillStray(a.tabId,'activated');}).catch(()=>{});};
    browser.tabs.onUpdated.addListener(hibStrayUpd);browser.tabs.onActivated.addListener(hibStrayAct);
    popupVttListener=details=>{
     if(details.tabId!==probe)return;
@@ -1397,7 +1431,7 @@ const hibRc133ResolveMedia=(msg,sender)=>{
     if(hibFramePrep<2&&Date.now()-began>(hibFramePrep?2200:800)){hibFramePrep++;browser.tabs.executeScript(probe,{code:"(()=>{let n=0;try{for(const f of document.querySelectorAll('iframe')){const a=(f.getAttribute('allow')||'');if(/autoplay/i.test(a))continue;const bb=f.getBoundingClientRect();if(bb.width<360||bb.height<200)continue;f.setAttribute('allow',(a?a+'; ':'')+'autoplay; fullscreen; encrypted-media');const src=f.getAttribute('src');if(src&&src!=='about:blank'&&f.getBoundingClientRect().width>=200){f.setAttribute('src','about:blank');setTimeout(()=>f.setAttribute('src',src),60);}n++;}}catch(e){}return n;})()"}).then(r=>console.info('[HIB RC346]',{status:'IFRAMES_AUTOPLAY_ALLOWED',count:r&&r[0]})).catch(()=>{});}
     // RC448: click rounds are counted only when something was really clicked (a round that finds no play control, e.g. while a heavy iframe embed is still
     // loading, used to use up the 3 rounds by 9 s and nothing was ever clicked again). Rounds repeat every 2.5 s, at most 14 tries, 3 real clicks.
-    if(hibClicks<3&&hibClickTries<14&&Date.now()>=hibNextClickAt&&![...history.values()].some(h=>h.maxAdvance>=1&&!hibRc297LooksLikeAd(h))){hibClickTries++;hibNextClickAt=Date.now()+1800;browser.tabs.executeScript(probe,{allFrames:true,code:"(()=>{try{ const big=el=>{const r=el.getBoundingClientRect();return r.width>=200&&r.height>=110;}; const fire=(el,x,y)=>{for(const ev of ['pointerdown','mousedown','pointerup','mouseup','click'])el.dispatchEvent(new MouseEvent(ev,{bubbles:true,cancelable:true,clientX:x,clientY:y,view:window}));try{el.click();}catch(e){}}; const vids=[...document.querySelectorAll('video')]; const v=vids.find(big); /* RC447: a play/pause button is a TOGGLE. Never click while a video is already playing (a second round used to pause xanimeporn's video that the first round had just started), and a big video that has its source loaded but sits paused is started with play(), not with another toggle click. */ if(vids.some(x=>!x.paused&&!x.ended&&x.readyState>=2))return false; const loadedPaused=vids.find(x=>big(x)&&x.currentSrc&&x.readyState>=2&&x.paused&&!x.ended); if(loadedPaused){try{loadedPaused.play().catch(()=>{});}catch(e){} return 'play-loaded-video';} const sels=['.vjs-big-play-button','.jw-display-icon-container','.jw-icon-display','.plyr__control--overlaid','[class*=\"big-play\"]','[class*=\"play-button\"]','[class*=\"playbutton\"]','[class*=\"play-overlay\"]','[class*=\"play_button\"]','[aria-label=\"Play\"]','button[title=\"Play\"]','.fp-play','.play-btn','#play','.play']; for(const q of sels){const el=document.querySelector(q);if(el&&el.getBoundingClientRect().width>8){el.click();return 'clicked '+q;}} const emptyVideo=vids.length>0&&vids.every(x=>!x.currentSrc&&x.readyState===0); if(!vids.length&&window.top!==window&&innerWidth<200)return false; /* RC501: a player's own 'Continue watching? You were at 0:29 [Continue] [Restart]' prompt (nhentai34) has to be answered before the video starts: such a button is clicked, but only inside a player / video container (never a site-level 'Continue' of an age gate or consent banner). */ const inPlayer=el=>{const c=el.closest('[class*=player],[id*=player],[class*=video],[id*=video],.plyr,.jwplayer,.video-js,.fp-ui,[class*=embed]');return !!c&&c!==document.body&&c!==document.documentElement;}; let labelled=null; for(const el of document.querySelectorAll('div,span,button,a,svg,i')){const t=(el.innerText||el.getAttribute('aria-label')||el.title||'').trim(); /* RC502: a label is not always the bare word - 'Play video: <Title>' / 'Watch <Title>' is common; match the leading phrase, not the whole string, but cap length so an unrelated block of body text starting with 'Watch' can't qualify. */ if((((/^(?:play(?:\\s+video)?|watch|click to play)\\b/i.test(t))&&t.length<=80)||(/^(continue|resume|continue watching|restart)$/i.test(t)&&inPlayer(el)))&&el.children.length<4){const r=el.getBoundingClientRect();if(r.width>8&&r.height>8&&r.width<innerWidth+5){labelled=el;break;}}} if(labelled){const r=labelled.getBoundingClientRect();fire(labelled,r.left+r.width/2,r.top+r.height/2);return 'clicked-label';} if(emptyVideo||(v&&!v.currentSrc&&v.readyState===0)){ const cx=Math.round(innerWidth/2),cy=Math.round(innerHeight/2); const top=document.elementFromPoint(cx,cy)||v; fire(top,cx,cy); try{(v||vids[0]).play().catch(()=>{});}catch(e){} return 'clicked-center:'+(top&&top.tagName)+'.'+String(top&&top.className).slice(0,30);} return 'no-match';}catch(e){return 'err:'+String(e&&e.message||e).slice(0,80);}})()"}).then(r=>{const res=(r||[]).map(x=>x?.result??x);if(res.some(x=>x&&x!=='no-match'&&!/^err:/.test(String(x))))hibClicks++;console.info('[HIB RC346] PLAY_ACTIVATION '+JSON.stringify({clicks:hibClicks,tries:hibClickTries,result:res}));}).catch(e=>console.info('[HIB RC346] PLAY_ACTIVATION_EXEC_FAILED '+String(e)));}
+    if(hibClicks<3&&hibClickTries<14&&Date.now()>=hibNextClickAt&&![...history.values()].some(h=>h.maxAdvance>=1&&!hibRc297LooksLikeAd(h))){hibClickTries++;hibNextClickAt=Date.now()+1800;browser.tabs.executeScript(probe,{allFrames:true,code:"(()=>{try{ const big=el=>{const r=el.getBoundingClientRect();return r.width>=200&&r.height>=110;}; const fire=(el,x,y)=>{for(const ev of ['pointerdown','mousedown','pointerup','mouseup','click'])el.dispatchEvent(new MouseEvent(ev,{bubbles:true,cancelable:true,clientX:x,clientY:y,view:window}));try{el.click();}catch(e){}}; const vids=[...document.querySelectorAll('video')]; const v=vids.find(big); /* RC447: a play/pause button is a TOGGLE. Never click while a video is already playing (a second round used to pause xanimeporn's video that the first round had just started), and a big video that has its source loaded but sits paused is started with play(), not with another toggle click. */ if(vids.some(x=>!x.paused&&!x.ended&&x.readyState>=2))return false; const loadedPaused=vids.find(x=>big(x)&&x.currentSrc&&x.readyState>=2&&x.paused&&!x.ended); if(loadedPaused){try{loadedPaused.play().catch(()=>{});}catch(e){} return 'play-loaded-video';} const sels=['.vjs-big-play-button','.jw-display-icon-container','.jw-icon-display','.plyr__control--overlaid','[class*=\"big-play\"]','[class*=\"play-button\"]','[class*=\"playbutton\"]','[class*=\"play-overlay\"]','[class*=\"play_button\"]','[aria-label=\"Play\"]','button[title=\"Play\"]','.fp-play','.play-btn','#play','.play']; for(const q of sels){const el=document.querySelector(q);if(el&&el.getBoundingClientRect().width>8){el.click();return 'clicked '+q;}} const emptyVideo=vids.length>0&&vids.every(x=>!x.currentSrc&&x.readyState===0); if(!vids.length&&window.top!==window&&innerWidth<200)return false; /* RC501: a player's own 'Continue watching? You were at 0:29 [Continue] [Restart]' prompt (nhentai34) has to be answered before the video starts: such a button is clicked, but only inside a player / video container (never a site-level 'Continue' of an age gate or consent banner). */ const inPlayer=el=>{const c=el.closest('[class*=player],[id*=player],[class*=video],[id*=video],.plyr,.jwplayer,.video-js,.fp-ui,[class*=embed]');return !!c&&c!==document.body&&c!==document.documentElement;}; /* HIB395_AUTOCLICK_NO_LINKS: the auto-click must never follow a LINK to another page. A page link labelled 'Watch ...' (a partner-site link with target=_blank rel=noopener) matched the label rule: every scan click opened that site in a new focused tab, which the closer could not tie to the scan tab (noopener hides the opener) and retries opened more. Links to '#', javascript: or this same page are still clicked. */ const navLink=el=>{const a=el&&el.closest&&el.closest('a[href]');if(!a)return false;const h=(a.getAttribute('href')||'').trim();if(!h||/^(#|javascript:)/i.test(h))return false;try{const u=new URL(a.href,location.href);if(u.origin===location.origin&&u.pathname===location.pathname)return false;}catch(e){}return true;}; let labelled=null; for(const el of document.querySelectorAll('div,span,button,a,svg,i')){if(navLink(el))continue;const t=(el.innerText||el.getAttribute('aria-label')||el.title||'').trim(); /* RC502: a label is not always the bare word - 'Play video: <Title>' / 'Watch <Title>' is common; match the leading phrase, not the whole string, but cap length so an unrelated block of body text starting with 'Watch' can't qualify. */ if((((/^(?:play(?:\\s+video)?|watch|click to play)\\b/i.test(t))&&t.length<=80)||(/^(continue|resume|continue watching|restart)$/i.test(t)&&inPlayer(el)))&&el.children.length<4){const r=el.getBoundingClientRect();if(r.width>8&&r.height>8&&r.width<innerWidth+5){labelled=el;break;}}} if(labelled){const r=labelled.getBoundingClientRect();fire(labelled,r.left+r.width/2,r.top+r.height/2);return 'clicked-label';} if(emptyVideo||(v&&!v.currentSrc&&v.readyState===0)){ const cx=Math.round(innerWidth/2),cy=Math.round(innerHeight/2); const top=document.elementFromPoint(cx,cy)||v; if(!navLink(top))fire(top,cx,cy); try{(v||vids[0]).play().catch(()=>{});}catch(e){} return 'clicked-center:'+(top&&top.tagName)+'.'+String(top&&top.className).slice(0,30);} return 'no-match';}catch(e){return 'err:'+String(e&&e.message||e).slice(0,80);}})()"}).then(r=>{const res=(r||[]).map(x=>x?.result??x);if(res.some(x=>x&&x!=='no-match'&&!/^err:/.test(String(x))))hibClicks++;console.info('[HIB RC346] PLAY_ACTIVATION '+JSON.stringify({clicks:hibClicks,tries:hibClickTries,result:res}));}).catch(e=>console.info('[HIB RC346] PLAY_ACTIVATION_EXEC_FAILED '+String(e)));}
     if(Date.now()-began>3500&&![...history.values()].some(h=>!hibRc297LooksLikeAd(h))){   // HIB395_FASTER_LANDING: was 8 s; the decisions inside keep their own minimum times
      try{
       // SOURCE DOWN: the player (or the page itself) shows an error page such as "404 - Not found". Nothing can be played now,
@@ -1821,7 +1855,7 @@ const hibRc133ResolveMedia=(msg,sender)=>{
       hibSV2Eligible(h);
 
     const usable=[...history.values()].filter(h=>
-      !hibRc297LooksLikeAd(h,hibSingleShortPlayed) &&
+      !h.dead && !hibRc297LooksLikeAd(h,hibSingleShortPlayed) &&
       (h.observations>=1) && ((h.maxAdvance>=1 && h.maxMediaTime>=1 && h.readyState>=2) || ((h.kind==='hlsManifest'||h.kind==='configSource')&&h.mVerified===true&&Date.now()-began>=(hibSiteKnown?1500:6000)&&hibNoneAdvanced) || (hibUnsupportedMode&&/^(?:currentSrc|src|videojs|source|configSource|scriptSource|netMedia)$/.test(h.kind)) || hibIdleReady(h) || hibFastHtml5(h) || hibSV2Ready(h) || hibKnownHit(h) || ((h.kind==='configSource'||h.kind==='netMedia'||h.kind==='scriptSource') && [...history.values()].some(x=>x.maxAdvance>=1&&x.maxMediaTime>=1&&x.readyState>=2))) &&
       (Date.now()-began-h.firstSeenMs)>=((h.kind==='configSource'||hibRc297SlugScore(h.url,target)>=2)?250:1000) && /^(?:currentSrc|src|videojs|source|hlsManifest|configSource|netMedia|scriptSource)$/.test(h.kind) &&
       !/(?:^|[\/_-])(?:ad|ads|adverts?|advertis(?:e|es|ing|ements?)|promos?|promotions?|preroll|partners?|sponsors?|sponsored|affiliates?)(?:[\/_-]|$)/i.test(new URL(h.url).pathname));
@@ -1908,6 +1942,16 @@ const hibRc133ResolveMedia=(msg,sender)=>{
       console.info('[HIB RC346]',{status:'MULTIPLE_CANDIDATES_BEST_CHOSEN',count:distinct.length,url:pickUrl,elapsedMs:Date.now()-began});
      }
     }
+    /* HIB395_UNPLAYED_FILE_MUST_ANSWER: a plain video file that never played here (accepted as 'unsupported format', idle, source-only...) must at least answer.
+     * A dead file (404 / 410 / a web page) makes the page's video element report 'not supported', which read as an undecodable format: the dead address got a
+     * verified '−' and only failed on right-click. Checked once per address, with the frame as Referer before it counts as dead; a slow or failed check is not 'dead'. */
+    if(pickUrl){const pk=chosen.find(h=>h.url===pickUrl);
+     if(pk&&!(pk.maxAdvance>=1)&&pk.kind!=='hlsManifest'&&!/[.](?:m3u8|mpd)(?:$|[?#])/i.test(pk.url)){
+      if(pk.deadCheck===undefined){pk.deadCheck=null;pk.deadCheck=await hibUnplayedFileDead(pk.url,pk.frame);}
+      if(pk.deadCheck){pk.dead=true;console.info('[HIB RC346]',{status:'UNPLAYED_FILE_DOES_NOT_ANSWER',http:pk.deadCheck.status,url:String(pk.url).slice(-60),elapsedMs:Date.now()-began});
+       pickUrl=null;
+       if(hibNoneAdvanced&&!chosen.some(h=>!h.dead))return {...last,ok:false,landing:true,reason:'source-down',verified:false,episodeCount:0,popupAttempted:true,error:null};}
+     }}
     if(!pickUrl&&hibUnsupportedMode&&Date.now()-began>=8000){
      console.info('[HIB RC346]',{status:'UNSUPPORTED_VIDEO_NO_SOURCE',elapsedMs:Date.now()-began,errors:[...errors].slice(0,3)});
      return {...last,ok:false,landing:true,reason:'unsupported-video',verified:false,episodeCount:0,popupAttempted:true,error:null};
@@ -2006,7 +2050,10 @@ const hibRc133ResolveMedia=(msg,sender)=>{
    if(popupManifestListener&&!hibQKeep)browser.webRequest.onBeforeRequest.removeListener(popupManifestListener);
    if(popupManifestHdrListener&&!hibQKeep)browser.webRequest.onHeadersReceived.removeListener(popupManifestHdrListener);
    if(popupMediaListener)browser.webRequest.onBeforeRequest.removeListener(popupMediaListener);
-   if(hibPopListener)browser.tabs.onCreated.removeListener(hibPopListener);
+   /* HIB395_AD_TABS_AFTER_SCAN: the closer was switched off BEFORE the scan tab was closed (below). Pop-under scripts open their tab while a page is being
+    * closed (pagehide / unload), so those tabs got through, focused, in the user's window (xanimeporn -> partner-site tabs). It now stays on for 10 s after
+    * the scan tab is gone; it only ever closes tabs whose opener is that scan tab. */
+   if(hibPopListener){const l=hibPopListener;setTimeout(()=>{try{browser.tabs.onCreated.removeListener(l);}catch(_){}},10000);}
    try{if(hibPopWin)browser.windows.onCreated.removeListener(hibPopWin);}catch(_){}
    if(hibGuardProbe!==null&&!hibQKeep)hibScanProbes.delete(hibGuardProbe);
    try{if(hibGuardReg)await hibGuardReg.unregister();}catch(_){}
@@ -2527,8 +2574,17 @@ browser.runtime.onMessage.addListener((msg)=>{
    // RC431: the most common names first (parent folder, then the media folder) so the usual case is found in the first batch.
    try{const m2=new URL(msg.url),dir2=m2.origin+m2.pathname.replace(/[^\/]*$/,''),up2=dir2.replace(/[^\/]+\/$/,'');
     const first=[];for(const d of (up2.length>m2.origin.length+1&&up2!==dir2?[up2,dir2]:[dir2]))for(const n of ['sub_en.vtt','eng.ass','en.vtt','eng.vtt','sub_en.ass','en.ass'])first.push(d+n);
-    guesses=first.concat(guesses);}catch(_){}
-   const uniq=[...new Set(guesses)].slice(0,48);
+    /* HIB395_EPISODE_SUB_NAMES: some players load an EPISODE-NUMBERED English file two folders above the stream (.../<show>/1080p/dash02/manifest.mpd
+     * with .../<show>/en_02.ass), fetched by the page's script only after playing a while, so the scan rarely sees it and a first play had no subtitles.
+     * The episode number is read from the stream path (a folder ending in digits: dash02 -> 02) and the page address (...-2), never from site rules. */
+    const eps=new Set();
+    for(const seg of m2.pathname.split('/').slice(0,-1)){const d=/(\d{1,3})$/.exec(seg);if(d&&!/^\d{3,4}[pk]?$/i.test(seg))eps.add(String(parseInt(d[1],10)));}
+    try{const pm=/[-_ ](\d{1,3})(?:\/|$)/.exec(decodeURIComponent(new URL(rec.page||msg.page||'').pathname));if(pm)eps.add(String(parseInt(pm[1],10)));}catch(_){}
+    const up3=up2.replace(/[^\/]+\/$/,'');
+    const epFolders=[up2,up3].filter((d,i,a)=>d.length>m2.origin.length+1&&a.indexOf(d)===i);
+    const epNames=[];for(const e of [...eps].slice(0,2))for(const tag of new Set([e.padStart(2,'0'),e]))for(const n of ['en_'+tag+'.ass','eng_'+tag+'.ass','en_'+tag+'.vtt','eng_'+tag+'.vtt'])for(const d of epFolders)epNames.push(d+n);
+    guesses=first.concat(epNames.slice(0,24),guesses);}catch(_){}
+   const uniq=[...new Set(guesses)].slice(0,64);
    // RC431: batches of 6 (the browser allows ~6 parallel requests per host; 48 at once made the later guesses time out in the queue).
    for(let i=0;i<uniq.length&&!found;i+=6){
     const res=await Promise.all(uniq.slice(i,i+6).map(u=>hibRc332FetchSub(u,rec.page||msg.page||'',3500)));
@@ -2599,6 +2655,31 @@ async function hibRefererNeedProbe(u,text,depth){
  try{if(sr.body)sr.body.cancel();}catch(_){}
  if([401,403,404,410,412].includes(sr.status)){const hh=hib101MediaOriginHints.get(u.href)||hib101MediaOriginHints.get(abs.href);if(hh){hh.needsReferer=true;hibRefererSync();console.info('[HIB RC346]',{status:'MEDIA_FILES_NEED_REFERER',host:abs.hostname,http:sr.status});}}
 }
+/* HIB395_FRAME_CARD_CLICK_THROUGH: relay put into the frames of a tab that has a learned iframe card (card_detector.js asks).
+ * Inert until the top page's card detector tells this frame (or its parent frame does) that it belongs to a card. Then a plain
+ * right-click inside it suppresses the frame's own menu and is reported to the top page, which opens HIB; left clicks are untouched. */
+function hib395FrameRelay(){
+ if(window===window.top||window.__hibFrameRelay)return;window.__hibFrameRelay=true;
+ let token=null,lastDown=0;
+ const fwd=()=>{try{for(let i=0;i<window.frames.length;i++)window.frames[i].postMessage({__hibFrameCard:'on',token},'*');}catch(_){}};
+ window.addEventListener('message',e=>{const d=e.data;if(!d||typeof d!=='object'||!d.__hibFrameCard)return;
+  if(d.__hibFrameCard==='on'&&e.source===window.parent&&typeof d.token==='string'){token=d.token;fwd();}
+  else if(d.__hibFrameCard==='ask'&&token&&e.source){try{e.source.postMessage({__hibFrameCard:'on',token},'*');}catch(_){}}
+ },true);
+ try{window.parent.postMessage({__hibFrameCard:'ask'},'*');}catch(_){}
+ const rc=e=>{
+  if(!token||e.button!==2||e.ctrlKey||e.shiftKey||e.altKey||e.metaKey)return;
+  e.preventDefault();e.stopImmediatePropagation();
+  if(e.type==='pointerdown'){lastDown=Date.now();window.top.postMessage({__hibFrameCard:'rc',token,kind:'pointerdown'},'*');}
+  else if(Date.now()-lastDown>800)window.top.postMessage({__hibFrameCard:'rc',token,kind:'contextmenu'},'*');   // native <video controls>: no pointerdown arrives
+ };
+ window.addEventListener('pointerdown',rc,true);window.addEventListener('contextmenu',rc,true);
+}
+browser.runtime.onMessage.addListener((msg,sender)=>{
+ if(msg?.type!=='hib395-frame-relay')return undefined;
+ const tabId=sender?.tab?.id;if(tabId==null||sender.frameId)return Promise.resolve({ok:false});
+ return browser.tabs.executeScript(tabId,{allFrames:true,matchAboutBlank:true,runAt:'document_idle',code:'('+hib395FrameRelay.toString()+')();'}).then(()=>({ok:true}),e=>({ok:false,error:String(e)}));
+});
 browser.runtime.onMessage.addListener((msg)=>{
  if(msg?.type!=='hib-rc326-verify-url')return undefined;
  return (async()=>{

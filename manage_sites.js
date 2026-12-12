@@ -98,11 +98,11 @@
   }
  }
  $('filter').oninput=()=>{page=0;render();};
- // Add a site: registered for images only. Video is chosen afterwards (checkbox), and stays subject to verification.
+ // HIB395_ENABLE_IS_VIDEO_ONLY: Add a site = VIDEO only (subject to verification). Images are a manual choice afterwards (Image checkbox).
  const addSite=async()=>{
   const h=norm($('newSite').value.replace(/^https?:\/\//i,'').split('/')[0]);
   if(!h||!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(h)){say('Enter a domain such as example.com.');return;}
-  await setImage(h,true);$('newSite').value='';await render();say(h+' added (images).');
+  await setVideo(h,true);$('newSite').value='';await render();say(h+' added (video). Tick Image to let HIB handle images here too.');
  };
  $('add').onclick=addSite;
  $('newSite').onkeydown=e=>{if(e.key==='Enter')addSite();};

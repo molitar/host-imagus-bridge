@@ -218,8 +218,9 @@
    * covering the hover player's mark, and swallowing the right-click. Such iframes are left to the hover player. */
   function ownedByHoverPlayer(e, t) {
     try {
+      // HIB395_FRAME_CARD_CLICK_THROUGH: the marker divs are pointer-events:none now (elementsFromPoint skips them): compare rectangles.
       return isTop && t && t.kind === 'iframe' && !!window.__HIB_HOVER_VIDEO__ &&
-        document.elementsFromPoint(e.clientX, e.clientY).some(x => x.classList && x.classList.contains('hib-rc394-frame-capture'));
+        [...document.querySelectorAll('.hib-rc394-frame-capture')].some(x => { if (x.style.display === 'none') return false; const b = x.getBoundingClientRect(); return e.clientX >= b.left && e.clientX <= b.right && e.clientY >= b.top && e.clientY <= b.bottom; });
     } catch (_) { return false; }
   }
 
@@ -241,6 +242,7 @@
 
   function onRightClick(e) {
     if (e.button !== 2 || e.ctrlKey || e.shiftKey || e.altKey || e.metaKey) return;
+    if (document.querySelector('[data-hib-shared-viewer="1"]')) return;   // HIB395_VIEWER_OWNS_RIGHT_CLICK: the open image viewer owns every right-click
     const t = playerTargetAt(e);
     if (!t) return;
     // A real <video> in the TOP document is owned by hover_video_player.js when it is active (site enabled in HIB, see header).

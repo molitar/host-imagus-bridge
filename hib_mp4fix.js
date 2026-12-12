@@ -36,7 +36,10 @@
     const co64=!T.stco,cb=T.stco||T.co64,nc=dv.getUint32(cb.o+cb.h+4),chunkOff=[];
     for(let i=0;i<nc;i++)chunkOff.push(co64?Number(dv.getBigUint64(cb.o+cb.h+8+8*i)):dv.getUint32(cb.o+cb.h+8+4*i));
     const offs=new Array(n);let si=0;
-    for(let ci=0;ci<nc&&si<n;ci++){let per=stsc[0][1];for(const [first,p] of stsc)if(ci+1>=first)per=p;let pos=chunkOff[ci];for(let k=0;k<per&&si<n;k++){offs[si]=pos;pos+=sizes[si];si++;}}
+    /* HIB395_STSC_LINEAR: the samples-per-chunk table is sorted by first chunk; walk it with one pointer. Scanning the whole table for every chunk was
+     * chunks x entries steps: a 13-minute MP4 (index at the end, 47 040 samples) froze the player page for 12 s, close and volume included. */
+    let sp=0,per=stsc.length?stsc[0][1]:0;
+    for(let ci=0;ci<nc&&si<n;ci++){while(sp+1<stsc.length&&ci+1>=stsc[sp+1][0]){sp++;per=stsc[sp][1];}let pos=chunkOff[ci];for(let k=0;k<per&&si<n;k++){offs[si]=pos;pos+=sizes[si];si++;}}
     if(si<n)continue;
     const mdhd=kid(dv,mdia,'mdhd');let timescale=0,duration=0;if(mdhd){const v=dv.getUint8(mdhd.o+mdhd.h);if(v===1){timescale=dv.getUint32(mdhd.o+mdhd.h+20);duration=Number(dv.getBigUint64(mdhd.o+mdhd.h+24));}else{timescale=dv.getUint32(mdhd.o+mdhd.h+12);duration=dv.getUint32(mdhd.o+mdhd.h+16);}}
     const seconds=timescale>0?duration/timescale:0;

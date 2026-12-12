@@ -39,12 +39,15 @@ try{
   /* ===== START 3A — SITE ACTIVATION STATE ===== */
 async function state(hostname){
  const host=normalize(hostname);
- const s=await browser.storage.local.get(['enabledSites','siteMediaModes','hibRc139ScanVideoHosts']);
+ const s=await browser.storage.local.get(['enabledSites','siteMediaModes','hibRc139ScanVideoHosts','hibImageSiteHosts']);
+ /* HIB395_IMAGE_MODE_CARDS: images switched on for the site (the same list the image scripts use). Images-only mode needs the card finder and the
+  * card picture viewer too, so they no longer depend on video being on. */
+ const imageEnabled=Object.entries(s.hibImageSiteHosts||{}).some(([k,v])=>v===true&&normalize(k)===host);
  const registered=Array.isArray(s.enabledSites)&&s.enabledSites.some(x=>normalize(typeof x==='string'?x:x?.host||x?.domain)===host);
  const modes=s.siteMediaModes||{};
  const permanentVideo=registered&&(modes[host]==='video'||modes['www.'+host]==='video');
  const override=s.hibRc139ScanVideoHosts?.[host]===true;
- return {host,registered,permanentVideo,override,effectiveVideoEnabled:!!(permanentVideo||override),activationSource:permanentVideo?'PERMANENT':override?'TEST_OVERRIDE':'DISABLED'};
+ return {host,registered,permanentVideo,override,imageEnabled,effectiveVideoEnabled:!!(permanentVideo||override),activationSource:permanentVideo?'PERMANENT':override?'TEST_OVERRIDE':'DISABLED'};
 }
 /* AUTOMATIC DIAGNOSTIC WINDOWS START — governed by HIB_DEVELOPER_DIAGNOSTICS. */
 // RC224: one persistent, passive monitor follows the active WEBSITE tab.

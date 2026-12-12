@@ -63,7 +63,9 @@
  }
  $('siteToggle').onchange=async()=>{
   if(!host)return;
-  if($('siteToggle').checked){await setImage(host,true);await setVideo(host,true);say('HIB enabled for '+host+' (images and video). The page was reloaded. The video site is registered after a verified playback.');}
+  /* HIB395_ENABLE_IS_VIDEO_ONLY: enabling HIB on a site turns on VIDEO only; images (HIB's gallery + viewer in place of Imagus) are a separate,
+    * manual choice (Add Image Site). Switching HIB off still removes both. */
+  if($('siteToggle').checked){await setVideo(host,true);say('HIB enabled for '+host+' (video). Use Add Image Site to let HIB handle images here too. The page was reloaded. The video site is registered after a verified playback.');}
   else{await setImage(host,false);await setVideo(host,false);say('HIB disabled for '+host+'. The page was reloaded.');}
   await sync();await reloadPage();
  };

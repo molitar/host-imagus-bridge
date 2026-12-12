@@ -15,13 +15,23 @@ const hibVidNorm = x => String(x || "").trim().toLowerCase().replace(/^\.+|\.+$/
 /* Same three run_at/all_frames groupings the static manifest entries used, just with per-host matches instead of <all_urls>. */
 const HIB_VID_GROUPS = [
   { runAt: "document_start", allFrames: true, js: ["hib_rc360_mse_observer.js", "hib_rc398_quality.js"] },
-  { runAt: "document_start", allFrames: false, js: ["activation_probe.js", "card_detector.js", "image_detection.js", "preview_freeze.js", "hover_video_player.js", "unified_player.js"] },
+  { runAt: "document_start", allFrames: false, js: ["activation_probe.js", "card_detector.js", "preview_freeze.js", "hover_video_player.js", "unified_player.js"] },
   { runAt: "document_start", allFrames: false, js: ["hib_shared_image_viewer.js", "hib_sieve_compat.js", "card_still_popup.js", "hib_sankaku_video.js"] },
   { runAt: "document_idle", allFrames: true, js: ["hib_rc411_capture_ui.js"] }
 ];
 /* hib_reddit_video.js is already Reddit-specific by design (Reddit's own post data model, not a generic player type) - kept as its own small
  * registration, gated on the SAME effectiveVideoEnabled check, instead of folding Reddit-only code into the generic groups above. */
 const HIB_VID_REDDIT = { runAt: "document_idle", allFrames: false, js: ["hib_reddit_video.js"] };
+/* HIB395_IMAGE_MODE_CARDS: a site with IMAGES on and video off still needs the card finder and the card picture viewer (right-click on a video card
+ * shows the real picture from the card's page, read from that page's og:image / video poster). Never the video scripts: no hover scans, no player. */
+const HIB_IMG_CARD_GROUPS = [
+  { runAt: "document_start", allFrames: false, js: ["card_detector.js"] },
+  { runAt: "document_start", allFrames: false, js: ["hib_shared_image_viewer.js", "hib_sieve_compat.js", "card_still_popup.js"] }
+];
+function hibGroupsFor(host, kind) {
+  if (kind === "image") return HIB_IMG_CARD_GROUPS;
+  return host === "reddit.com" ? [...HIB_VID_GROUPS, HIB_VID_REDDIT] : HIB_VID_GROUPS;
+}
 
 function hibVidMatches(host) {
   return ["https://" + host + "/*", "https://www." + host + "/*", "http://" + host + "/*", "http://www." + host + "/*"];
@@ -29,7 +39,7 @@ function hibVidMatches(host) {
 
 async function hibVidWantedHosts() {
   let s = {};
-  try { s = await browser.storage.local.get(["enabledSites", "siteMediaModes", "hibRc139ScanVideoHosts"]); } catch (e) { return []; }
+  try { s = await browser.storage.local.get(["enabledSites", "siteMediaModes", "hibRc139ScanVideoHosts", "hibImageSiteHosts"]); } catch (e) { return []; }
   const candidates = new Set();
   for (const x of Array.isArray(s.enabledSites) ? s.enabledSites : []) {
     const h = hibVidNorm(typeof x === "string" ? x : (x && (x.host || x.domain)));
@@ -37,20 +47,21 @@ async function hibVidWantedHosts() {
   }
   for (const k of Object.keys(s.siteMediaModes || {})) { const h = hibVidNorm(k); if (h) candidates.add(h); }
   for (const k of Object.keys(s.hibRc139ScanVideoHosts || {})) { const h = hibVidNorm(k); if (h) candidates.add(h); }
+  for (const k of Object.keys(s.hibImageSiteHosts || {})) { const h = hibVidNorm(k); if (h) candidates.add(h); }
   candidates.add("reddit.com");   // always a candidate so its own registration follows the same enabled/disabled check, never injected unconditionally
   const wanted = [];
   for (const h of candidates) {
     if (!h || !/^[a-z0-9.-]+$/.test(h) || h.includes("..")) continue;
-    try { if ((await state(h)).effectiveVideoEnabled) wanted.push(h); } catch (e) {}
+    try { const st = await state(h); if (st.effectiveVideoEnabled) wanted.push([h, "video"]); else if (st.imageEnabled) wanted.push([h, "image"]); } catch (e) {}
   }
   return wanted;
 }
 
 /* Inject the groups into tabs that match `host` and are ALREADY open (dynamic contentScripts.register only applies to future navigations/frames). */
-async function hibVidInjectOpenTabs(host) {
+async function hibVidInjectOpenTabs(host, kind) {
   let tabs = [];
   try { tabs = await browser.tabs.query({ url: hibVidMatches(host) }); } catch (e) { return; }
-  const groups = host === "reddit.com" ? [...HIB_VID_GROUPS, HIB_VID_REDDIT] : HIB_VID_GROUPS;
+  const groups = hibGroupsFor(host, kind);
   for (const tab of tabs) {
     for (const g of groups) {
       for (const file of g.js) {
@@ -66,16 +77,16 @@ function hibVidSync() {
   return hibVidSyncQueue;
 }
 async function hibVidSyncOnce() {
-  const wanted = new Set(await hibVidWantedHosts());
-  for (const [h, regs] of Array.from(hibVidRegs)) {
-    if (!wanted.has(h)) {
-      for (const r of regs) { try { await r.unregister(); } catch (e) {} }
+  const wanted = new Map(await hibVidWantedHosts());   // host -> "video" | "image"
+  for (const [h, entry] of Array.from(hibVidRegs)) {
+    if (wanted.get(h) !== entry.kind) {
+      for (const r of entry.regs) { try { await r.unregister(); } catch (e) {} }
       hibVidRegs.delete(h);
     }
   }
-  for (const h of wanted) {
+  for (const [h, kind] of wanted) {
     if (hibVidRegs.has(h)) continue;
-    const groups = h === "reddit.com" ? [...HIB_VID_GROUPS, HIB_VID_REDDIT] : HIB_VID_GROUPS;
+    const groups = hibGroupsFor(h, kind);
     const regs = [];
     try {
       for (const g of groups) {
@@ -86,15 +97,15 @@ async function hibVidSyncOnce() {
           allFrames: g.allFrames
         }));
       }
-      hibVidRegs.set(h, regs);
-      await hibVidInjectOpenTabs(h);   // catch tabs already open on this host before it was enabled
+      hibVidRegs.set(h, { kind, regs });
+      await hibVidInjectOpenTabs(h, kind);   // catch tabs already open on this host before it was enabled
     } catch (e) { console.warn("[HIB site-gated] register failed", h, e); for (const r of regs) { try { await r.unregister(); } catch (_) {} } }
   }
-  console.log("[HIB site-gated] video-enabled hosts:", Array.from(wanted));
+  console.log("[HIB site-gated] hosts:", Array.from(wanted).map(([h, k]) => h + ":" + k));
 }
 let hibVidSyncTimer = null;
 browser.storage.onChanged.addListener((ch, area) => {
-  if (area !== "local" || !(ch.enabledSites || ch.siteMediaModes || ch.hibRc139ScanVideoHosts)) return;
+  if (area !== "local" || !(ch.enabledSites || ch.siteMediaModes || ch.hibRc139ScanVideoHosts || ch.hibImageSiteHosts)) return;
   clearTimeout(hibVidSyncTimer);
   hibVidSyncTimer = setTimeout(hibVidSync, 300);
 });
@@ -106,8 +117,9 @@ browser.runtime.onMessage.addListener(msg => {
   if (msg?.type !== "hib-rc161-injection-state") return undefined;
   return (async () => {
     const host = hibVidNorm(msg.host);
-    const registered = hibVidRegs.has(host);
-    const files = registered ? (host === "reddit.com" ? [...HIB_VID_GROUPS, HIB_VID_REDDIT] : HIB_VID_GROUPS).flatMap(g => g.js) : [];
+    const entry = hibVidRegs.get(host);
+    const registered = !!entry;
+    const files = entry ? hibGroupsFor(host, entry.kind).flatMap(g => g.js) : [];
     let st = null; try { st = await state(host); } catch (e) {}
     return { host, registered, files, activation: st };
   })();

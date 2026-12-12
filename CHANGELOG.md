@@ -1,5 +1,37 @@
 # Changelog
 
+## 3.2.395 — pre-release: picture viewer focus, video-first site switch, safer scans (upgrades 3.1.394; same add-on ID, same name)
+
+Installs over 3.1.394 and 3.1.0 and keeps your settings. **Pre-release:** not signed by Mozilla yet, see [Installing a Preview Build](https://github.com/molitar/host-imagus-bridge/wiki/Installing-a-Preview-Build).
+
+Build 395 is the result of many test builds after 3.1.394, mostly on the picture viewer, right-click handling and scanning.
+
+### Sites: video first, images by choice
+* **Turning HIB on for a site now turns on video only.** Pictures stay with Imagus Reborn until you choose *Add Image Site* (toolbar popup) or tick *Image* (Manage Sites). Before, the switch turned on both, and *Add* in Manage Sites added images only. Sites you already have keep their settings.
+* **Images-only sites work on video cards too:** with images on and video off, a right-click on a video card opens its real picture (the episode's poster) in the HIB viewer.
+
+### Picture viewer
+* **Right-click and the wheel follow focus:**
+  * Left-click the picture: the wheel zooms, right-click resets the zoom.
+  * Move onto the window frame, the title bar or the page outside the window: the wheel resizes the window, right-click closes it. Focus now returns to the window there even when the picture is zoomed larger than the window.
+  * While the viewer is open, the wheel outside it no longer scrolls the page behind.
+* **Clicks no longer reach the page behind the viewer.** A right-click on the viewer could open the video of whatever card was behind it.
+* **The viewer no longer closes when you let go of the right button** that opened it.
+* **Imagus Reborn leaves HIB's viewer alone:** it no longer opens its own popup of the viewer's picture (seen as a second window behind the viewer, or after closing).
+* Removed an old leftover (from before HIB had its own viewer) that handed card pictures to Imagus.
+
+### Scanning
+* **The scan never follows links to other sites.** Its auto-click could click a partner link (for example "Watch ...") and open that site in new tabs, again and again.
+* Pop-up and pop-under tabs opened during a scan are closed even when they appear just after the scan ends.
+* If an advert sends the scan tab to another site, the scan tab is sent back once, and focus returns to your tab if the scan tab grabs it.
+* Right-clicks HIB takes for a card are not passed on to the page (adverts that listen for the button release can no longer open).
+* A video file that does not answer (404 or a web page instead of video) is reported as dead instead of waiting.
+
+### Player and cards
+* Cards made of an embedded player (iframe) open on a left-click as well as a right-click.
+* Large MP4 files no longer freeze the tab while HIB reads them.
+* Episode subtitle files stored beside the stream are found for more players.
+
 ## 3.1.394 — pre-release: plays almost any file, audio level, sieves, FFmpeg Companion (upgrades 3.1.0; same add-on ID, same name)
 
 Installs over 3.1.0 and keeps your settings. **Pre-release:** not signed by Mozilla yet, see [Installing a Preview Build](https://github.com/molitar/host-imagus-bridge/wiki/Installing-a-Preview-Build).

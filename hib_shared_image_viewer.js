@@ -183,6 +183,8 @@
   if(!force&&(s.fullscreen||document.fullscreenElement===s.host)&&
      performance.now()-(s.lastFullscreenRightDown||-Infinity)<1500)return;
   state=null;s.closed=true;
+  clearInterval(s.imagusTimer);
+  for(const [el,[v,pr]] of (s.imagusSaved||new Map())){try{if(v)el.style.setProperty("display",v,pr);else el.style.removeProperty("display");}catch(_){}}
   hibImageDiagSession=null;
   hibImageDiagRemove();
   document.removeEventListener("fullscreenchange",s.fullListener);
@@ -247,7 +249,9 @@
    "background:transparent","visibility:hidden","opacity:0",
    "pointer-events:none"
   ].join(";");
-  const root=host.attachShadow({mode:"open"});
+  /* HIB395_CLOSED_VIEWER_ROOT: CLOSED shadow root. Other extensions (Imagus Reborn) looked inside the open one, took the viewer's own picture for a
+   * page image and opened their popup of it (it appeared behind the window and again after closing). HIB keeps direct references to its elements. */
+  const root=host.attachShadow({mode:"closed"});
   const stage=document.createElement("div");
   stage.style.cssText=[
    "all:initial","position:absolute","left:0","right:0","top:24px",
@@ -856,17 +860,19 @@
     if(state!==s||s.fullscreen||s.wheelFocus!=="image"||s.drag)return;
     // Shadow DOM retargeting makes composedPath unreliable for pointer
     // events captured outside the viewer. Use the actual image rectangle.
-    const r=image.getBoundingClientRect();
-    if(e.clientX<r.left||e.clientX>=r.right||
+    /* HIB395_FRAME_TAKES_FOCUS: IMAGE focus is kept everywhere INSIDE the window's picture area (the black backing, less its 2 px frame), also over
+     * the empty space around a picture zoomed small; the frame, the title bar or the page outside the window gives focus back to the window. The
+     * picture's own rectangle was used before: zoomed larger than the window it covered the frame and the page, so focus never came back. */
+    const br=backing.getBoundingClientRect(),F=2;
+    const r={left:br.left+F,top:br.top+F,right:br.right-F,bottom:br.bottom-F};
+    let onBar=false;try{const tr=toolbar.getBoundingClientRect();onBar=tr.width>0&&e.clientX>=tr.left&&e.clientX<tr.right&&e.clientY>=tr.top&&e.clientY<tr.bottom;}catch(_){}
+    if(onBar||e.clientX<r.left||e.clientX>=r.right||
        e.clientY<r.top||e.clientY>=r.bottom){
      hib231Focus("frame");
     }
    };
    document.addEventListener("pointermove",s.pagePointerMoveListener,true);
-   image.addEventListener("pointerleave",()=>{
-    if(state===s&&!s.fullscreen&&s.wheelFocus==="image"&&!s.drag)
-     hib231Focus("frame");
-   });
+   /* HIB395_FRAME_TAKES_FOCUS: leaving the picture itself no longer drops image focus (see the pointer-move rule above) */
    // Losing pointer capture after a drag is not a focus change. The
    // pointermove/pointerleave handlers restore window focus on exit.
   }
@@ -922,8 +928,9 @@
 
   s.galleryWheelListener=e=>{
    if(state!==s||!gallery)return;
-   // Do not hijack ordinary page scrolling outside the viewer.
-   if(!e.composedPath().includes(host))return;
+   /* HIB395_OUTSIDE_IS_WINDOW_FOCUS: while the viewer is open, the page outside the window belongs to the WINDOW (user rule): the wheel there resizes
+    * the window instead of scrolling the page behind it. It used to be left to the page. */
+   if(!e.composedPath().includes(host)&&(s.fullscreen||s.wheelFocus!=="frame"))return;
    if(s.wheelFocus==="frame"&&!s.fullscreen){
     handleFrameWheel(e);
    }else{
@@ -978,14 +985,15 @@
     const path=typeof e.composedPath==="function"?e.composedPath():[];
     const inside=path.includes(host);
     const fullActive=s.fullscreen||document.fullscreenElement===host;
-    if(!fullActive&&!inside)return;
+    /* HIB395_OUTSIDE_IS_WINDOW_FOCUS: a right-click on the page outside the window closes the viewer (window focus) */
+    if(!fullActive&&!inside&&s.wheelFocus!=="frame")return;
     // HIB 3.1.355: card/still viewers (not the native site gallery) close on a plain
     // right-click in window mode even after the image was left-clicked; holding the
     // right button 900 ms resets the image instead (suppresses the close).
     const cardMode=!nativeGallery;
     const heldReset=cardMode&&performance.now()-(s.hib355HoldFired||-Infinity)<1500;
     if(heldReset){e.preventDefault();e.stopImmediatePropagation();return;}
-    const reset=fullActive||(!cardMode&&s.wheelFocus==="image");
+    const reset=fullActive||s.wheelFocus==="image";   /* HIB395_316_RIGHT_CLICK_RULE: as in 3.1.316, for every viewer (3.1.355 made card viewers always close) */
     if(fullActive)s.lastFullscreenRightDown=performance.now();
     // In normal window mode, right-click closes only when directed at
     // the actual viewer. Outside-page clicks remain webpage-owned.
@@ -1164,6 +1172,29 @@
   toolbar.append(counter,titleEl,full,dismiss);
   root.append(windowChrome,stage,toolbar,resEl);
   document.documentElement.append(host);
+  /* HIB395_VIEWER_HIDES_IMAGUS: once the picture is zoomed larger than the window, Imagus Reborn takes the viewer's own picture for a page image and
+   * opens its own popup of it (captioned with the alt text "HIB image"), which then receives the wheel, drags and right-clicks. HIB already kept
+   * Imagus hidden while its native gallery is open (hib_img_content.js hibImgSuppressImagus); every HIB viewer now does the same while it is open,
+   * and gives Imagus's popup and loader their own display value back when it closes. */
+  s.imagusSaved=new Map();
+  /* Imagus Reborn keeps its popup inside a shadow root, so a plain getElementById never finds it (same deep search as hib_img_content.js
+   * hibImgFindById); found elements are remembered so the tree is not walked again while they stay in the page. */
+  const deepFind=(root,id,seen=new Set())=>{
+   if(!root||seen.has(root))return null;seen.add(root);
+   try{const d=root.querySelector("#"+id);if(d)return d;
+    for(const n of root.querySelectorAll("*")){if(!n.shadowRoot||n===host)continue;const f=deepFind(n.shadowRoot,id,seen);if(f)return f;}}catch(_){}
+   return null;
+  };
+  const imagusEls={};
+  const hideImagus=()=>{
+   if(state!==s)return;
+   for(const id of ["imagus-popup","imagus-loader"]){
+    let el=imagusEls[id];if(!el||!el.isConnected)el=imagusEls[id]=deepFind(document,id);if(!el)continue;
+    if(!s.imagusSaved.has(el))s.imagusSaved.set(el,[el.style.getPropertyValue("display"),el.style.getPropertyPriority("display")]);
+    if(el.style.getPropertyValue("display")!=="none"||el.style.getPropertyPriority("display")!=="important")el.style.setProperty("display","none","important");
+   }
+  };
+  hideImagus();s.imagusTimer=setInterval(hideImagus,120);
   label();
   // HIB 3.1.281: The toolbar must never appear at its 96px placeholder
   // position. Keep the whole viewer invisible while the first image loads

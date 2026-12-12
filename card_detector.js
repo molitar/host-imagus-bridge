@@ -900,11 +900,36 @@ function scan(){const seen=new Set(),rows=[];
  Object.assign(frameCaptureLayer.style,{position:'fixed',inset:'0',zIndex:'999999',pointerEvents:'none'});
  const captureDivRow=new Map(); // capture div -> the manual card's own element (what relevant() must resolve to)
  const captureDivByEl=new Map(); // manual card element -> its capture div
- function frameCapturePointerDown(e){
-  if(e.button!==0)return; // only a real left click passes through; right-click stays ours
-  const div=e.currentTarget;div.style.pointerEvents='none';
-  setTimeout(()=>{div.style.pointerEvents='auto';},0);
+ /* HIB395_FRAME_CARD_CLICK_THROUGH: the one-tick pointer-events toggle above never let a left click through (mousedown is aimed at the
+  * div together with pointerdown, mouseup came after the div was back), so the site's own player could not be started at all.
+  * The div is now only a marker of the iframe's area (pointer-events:none): every click goes to the site. Hover still works from
+  * the iframe element / cardAtPoint. A right-click INSIDE the frame is reported by a small relay that the background puts into the
+  * card's frames (hib395-frame-relay): the frame suppresses its own menu and posts 'rc' to the top page, which opens HIB here. */
+ const hibFrameToken='hibfc-'+Math.random().toString(36).slice(2)+Date.now().toString(36);
+ const hibArmedFrames=new WeakSet();let hibRelayAskedAt=0;
+ function hibRowForFrameWindow(src){
+  for(const row of inventory){if(!row.manual||!row.frameEl||!row.frameEl.isConnected)continue;
+   let w=src;for(let i=0;w&&i<8;i++){try{if(w===row.frameEl.contentWindow)return row;if(w===w.parent)break;w=w.parent;}catch(_){break;}}}
+  return null;
  }
+ function hibArmFrame(frameEl,force){
+  try{
+   if(force||Date.now()-hibRelayAskedAt>1500){hibRelayAskedAt=Date.now();browser.runtime.sendMessage({type:'hib395-frame-relay'}).catch(()=>{});}
+   const tell=()=>{try{frameEl.contentWindow&&frameEl.contentWindow.postMessage({__hibFrameCard:'on',token:hibFrameToken},'*');}catch(_){}};
+   setTimeout(tell,400);setTimeout(tell,1500);
+  }catch(_){}
+ }
+ window.addEventListener('message',e=>{
+  const d=e.data;if(!d||typeof d!=='object'||!d.__hibFrameCard||!e.source)return;
+  if(d.__hibFrameCard==='ask'){const row=hibRowForFrameWindow(e.source);if(row&&e.source===row.frameEl.contentWindow){try{e.source.postMessage({__hibFrameCard:'on',token:hibFrameToken},'*');}catch(_){}}return;}
+  if(d.__hibFrameCard!=='rc'||d.token!==hibFrameToken)return;
+  const row=hibRowForFrameWindow(e.source);if(!row)return;
+  const b=row.frameEl.getBoundingClientRect();
+  const fake={button:2,type:'pointerdown',ctrlKey:false,shiftKey:false,altKey:false,metaKey:false,target:row.frameEl,clientX:Math.round(b.left+b.width/2),clientY:Math.round(b.top+b.height/2),preventDefault(){},stopPropagation(){},stopImmediatePropagation(){}};
+  try{window.__HIB_HOVER_VIDEO__?.peek?.(fake);}catch(_){}
+  let ok=false;try{ok=!!window.__HIB_HOVER_VIDEO__?.claimRightClick?.(fake);}catch(_){}
+  try{browser.runtime.sendMessage({type:'hib-rc360-log',event:'HIB395_FRAME_CARD_RIGHT_CLICK',detail:{via:d.kind||'',claimed:ok}}).catch(()=>{});}catch(_){}
+ },true);
  function syncFrameCaptures(){
   if(!document.documentElement)return;
   if(!frameCaptureLayer.isConnected)document.documentElement.appendChild(frameCaptureLayer);
@@ -915,10 +940,13 @@ function scan(){const seen=new Set(),rows=[];
    let div=captureDivByEl.get(row.el);
    if(!div){
     div=document.createElement('div');div.className='hib-rc394-frame-capture';
-    Object.assign(div.style,{position:'fixed',pointerEvents:'auto',background:'transparent'});
-    div.addEventListener('pointerdown',frameCapturePointerDown);
+    Object.assign(div.style,{position:'fixed',pointerEvents:'none',background:'transparent'});
     frameCaptureLayer.appendChild(div);captureDivByEl.set(row.el,div);captureDivRow.set(div,row.el);
    }
+   if(!hibArmedFrames.has(row.frameEl)){const fe=row.frameEl;hibArmedFrames.add(fe);
+    fe.addEventListener('load',()=>hibArmFrame(fe,true));
+    fe.addEventListener('mouseenter',()=>hibArmFrame(fe,false));   // frames the player creates later (nested embeds) get the relay too
+    hibArmFrame(fe,true);}
    const b=row.frameEl.getBoundingClientRect();
    if(b.width<8||b.height<8||b.bottom<0||b.right<0||b.top>innerHeight||b.left>innerWidth){div.style.display='none';continue;}
    Object.assign(div.style,{display:'block',left:b.left+'px',top:b.top+'px',width:b.width+'px',height:b.height+'px'});
@@ -2104,7 +2132,7 @@ async function loadLearned(){try{const v=await browser.storage.local.get([LEARN_
    /* ===== END 1C — SITE RULES / STORAGE HANDOFF ===== */
   /* ===== START 1D — DOM UPDATES / ACTIVATION / INVENTORY ===== */
 function scheduleScan(){if(!enabled)return;if(refreshTimer)return;refreshTimer=setTimeout(()=>{refreshTimer=null;if(!enabled)return;scan();releaseDecorativeOverlays();},350);}
- async function refreshGate(){try{const value=await browser.runtime.sendMessage({type:'hib-rc153-read-activation',host});const next=!!value.effectiveVideoEnabled;
+ async function refreshGate(){try{const value=await browser.runtime.sendMessage({type:'hib-rc153-read-activation',host});const next=!!(value.effectiveVideoEnabled||value.imageEnabled);   /* HIB395_IMAGE_MODE_CARDS: the card finder also serves the image viewer */
   if(next!==enabled){enabled=next;clearHover();log('SCANNER_ACTIVATION',{enabled,source:value.activationSource});}
   gate=value;if(enabled)scheduleScan();else{clearTimeout(refreshTimer);refreshTimer=null;inventory=[];lastInventorySignature='';syncFrameCaptures();}
  }catch(e){log('ACTIVATION_ERROR',String(e));}}

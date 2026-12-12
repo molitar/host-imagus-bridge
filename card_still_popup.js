@@ -762,14 +762,22 @@ function endPending(){
  }
  const inViewer=e=>!!host&&e.composedPath().includes(host);
  function suppress(e){
+  /* HIB395_OPENING_CLICK_KEEPS_VIEWER: on Windows the contextmenu of a right-click comes when the button is RELEASED. HIB opens the viewer on button-down,
+   * under the pointer, so that release landed inside the viewer and the viewer took it as "right-click on the viewer = close": it vanished as soon as
+   * the button was let go. The contextmenu that ends the SAME right-click HIB opened the viewer with is swallowed; the next right-click closes as before. */
+  if(e.type==='pointerdown'||e.type==='mousedown'){if(e.type==='pointerdown')openingGesture=false;}
+  else if(e.type==='contextmenu'&&openingGesture){openingGesture=false;if(e.cancelable)e.preventDefault();e.stopImmediatePropagation();e.stopPropagation();return;}
   if(e.button!==2||e.shiftKey)return;
   // HIB 3.1.324: the single shared gallery exclusively owns all input
   // occurring inside its window. Never let card/video-site interception
   // preempt gallery image reset, window-focus actions, or fullscreen rules.
   if(inViewer(e))return;
+  /* HIB395_OUTSIDE_IS_WINDOW_FOCUS: while a viewer is open, a right-click outside it is the viewer's (it closes it), not a right-click on a new card */
+  if(host&&hib219Handle?.isCurrent?.())return;
   // SECTION 5 / VERIFIED VIDEO HANDOFF: the video controller claims only
   // cards whose media source passed its own probe. Image fallback stays intact.
   if(window.__HIB_HOVER_VIDEO__?.claimRightClick(e)){
+   claimedAt=Date.now();
    if(e.cancelable)e.preventDefault();
    e.stopImmediatePropagation();e.stopPropagation();
    return;
@@ -779,7 +787,16 @@ function endPending(){
   if(pendingCard){if(e.cancelable)e.preventDefault();e.stopImmediatePropagation();e.stopPropagation();return;}
   if(e.cancelable)e.preventDefault();
   e.stopImmediatePropagation();e.stopPropagation();
-  if(e.type==='pointerdown')openStill(hit);
+  claimedAt=Date.now();
+  if(e.type==='pointerdown'){openingGesture=true;openStill(hit);}
+ }
+ /* HIB395_HANDLERS_FIRST: the rest of a right-click that HIB took for a card (button-up and auxclick) is not handed to the page either: an advert listening
+  * to mouseup / pointerup / auxclick otherwise still sent the tab to an advert. Only within 1.5 s of HIB's own claim, only for the right button. */
+ let claimedAt=0,openingGesture=false;
+ function swallowRest(e){
+  if(e.button!==2||Date.now()-claimedAt>1500)return;
+  if(e.cancelable)e.preventDefault();
+  e.stopImmediatePropagation();e.stopPropagation();
  }
  /* ========================================================================
   * RC240 CRITICAL CROSS-SITE INTERACTION ISOLATION — DO NOT REMOVE.
@@ -794,15 +811,20 @@ function endPending(){
  const viewerEvents=[];
    /* ===== END 4G — PENDING RESOLUTION / ORIGINAL FALLBACK ===== */
   /* ===== START 4H — SITE ACTIVATION / EVENT GATES ===== */
-function setViewerGate(active){
+/* HIB395_HANDLERS_FIRST: the listeners used to be added only AFTER the activation answer came back from the background (an async round trip), so
+  * the page's own scripts had already registered theirs: an advert's window-capture mousedown/pointerdown/contextmenu handler then saw the right-click
+  * BEFORE HIB and either stopped it (nothing opened) or sent the tab to an advert (tab-under) the moment the viewer opened. Listeners registered at
+  * document_start run before every page script's listener. They are added once, at once, and do nothing at all until the site is switched on, so the
+  * RC240 rule above (no interaction change on a site that is not switched on) still holds; this script is also only injected on switched-on sites. */
+ let viewerListening=false;
+ function listenEarly(){
+  if(viewerListening)return;viewerListening=true;
+  for(const [type,handler] of viewerEvents)window.addEventListener(type,e=>{if(viewerActive)handler(e);},true);
+ }
+ function setViewerGate(active){
   if(active===viewerActive)return;
   viewerActive=active;
-  if(active){
-   for(const [type,handler] of viewerEvents)window.addEventListener(type,handler,true);
-  }else{
-   for(const [type,handler] of viewerEvents)window.removeEventListener(type,handler,true);
-   ++pendingRun;endPending();close();
-  }
+  if(!active){++pendingRun;endPending();close();}
  }
  async function refreshViewerGate(){
   try {
@@ -823,7 +845,7 @@ function setViewerGate(active){
    setViewerGate(false);
   }
  }
- viewerEvents.push(['pointerdown',suppress],['mousedown',suppress],['contextmenu',suppress]);
+ viewerEvents.push(['pointerdown',suppress],['mousedown',suppress],['contextmenu',suppress],['pointerup',swallowRest],['mouseup',swallowRest],['auxclick',swallowRest],['click',swallowRest]);
  // HIB 3.1.325: HIB Gallery alone owns outside-click and keyboard dismissal.
  // Card discovery must not close the shared window through competing handlers.
  // Ctrl + Right Shift = the same as a right-click on the card under the pointer (image popup; closes the popup when it is open).
@@ -842,6 +864,7 @@ function setViewerGate(active){
   * this file (confirmed by search), so this has always thrown ReferenceError: size is not defined
   * and never actually resized anything. Removed rather than guessing a reimplementation. */
  viewerEvents.push(['pagehide',()=>{++pendingRun;endPending();close();}]);
+ listenEarly();
  browser.storage.onChanged.addListener((change,area)=>{
   if(area==='local'&&['enabledSites','siteMediaModes','hibRc139ScanVideoHosts','hibImageSiteHosts'].some(k=>k in change))refreshViewerGate();
  });
