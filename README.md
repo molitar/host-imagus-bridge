@@ -28,6 +28,14 @@ Three add-ons built to work together, for a better way to browse in Firefox:
 | **[Update Scanner Reborn](https://addons.mozilla.org/firefox/addon/update-scanner-reborn/)** | Watches the pages you choose and tells you when they change. It can hide, ignore or block the parts of a page you do not want (adverts, tickers, pop-ups). |
 | **Host Imagus Bridge (HIB)** | Opens full-size pictures and plays videos on the sites you add. Its own player plays MP4, HLS and DASH video that Firefox's built-in player cannot play on its own, with styled subtitles, resume and keyboard control. |
 
+## What's new in 3.2.396 (pre-release)
+
+Details in the [CHANGELOG](CHANGELOG.md):
+
+* **Resolution:** the menu opens on Auto (closest to your Preferred quality); a resolution you pick by hand is kept for that site and glows red until you pick Auto again.
+* **Slow or damaged files:** resuming starts sooner, stuck jumps recover, and the player says when the video's own server is the problem.
+* **Wrapped links:** links that carry the real address encoded inside their own address preview like the direct link.
+
 ## What's new in 3.2.395 (pre-release)
 
 Build 395 follows many test builds after 3.1.394. Details in the [CHANGELOG](CHANGELOG.md):
