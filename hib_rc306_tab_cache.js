@@ -3,7 +3,7 @@
  * prefetched HLS/DASH segments. Bounded storage, no persistence after tab
  * navigation/reload/close or browser restart. Never caches passwords or pages. */
 (() => {
- const DB='hib-rc306-tab-media',STORE='chunks',MAX_TAB=192*1024*1024,MAX_TOTAL=384*1024*1024,MAX_ENTRY=8*1024*1024;
+ const DB='hib-rc306-tab-media',STORE='chunks',MAX_TAB=768*1024*1024,MAX_TOTAL=1536*1024*1024,MAX_ENTRY=8*1024*1024;
  const meta=new Map();let total=0,dbp=null,serial=Promise.resolve();
  function open(){if(dbp)return dbp;dbp=new Promise((resolve,reject)=>{const q=indexedDB.open(DB,1);q.onupgradeneeded=()=>{if(!q.result.objectStoreNames.contains(STORE))q.result.createObjectStore(STORE);};q.onsuccess=()=>{q.result.onclose=()=>{dbp=null;};resolve(q.result);};q.onerror=()=>{dbp=null;reject(q.error);};});return dbp;}
  function txn(db,mode,run){return new Promise((resolve,reject)=>{const t=db.transaction(STORE,mode),s=t.objectStore(STORE);let q;try{q=run(s);}catch(e){reject(e);return;}t.oncomplete=()=>resolve(q?.result);t.onerror=()=>reject(t.error);t.onabort=()=>reject(t.error);});}
@@ -16,12 +16,14 @@
   if(!(b instanceof ArrayBuffer)||b.byteLength<1||b.byteLength>MAX_ENTRY)return {ok:false,reason:'size'};
   const k=id(tab,key,part),now=Date.now();if(meta.has(k))return {ok:true,cached:true};
   let used=()=>[...meta.values()].reduce((n,x)=>n+(x.tab===tab?x.size:0),0);
-  for(const [old,x] of [...meta].sort((a,b)=>a[1].at-b[1].at)){
+  /* HIB395_CACHE_FITS_EPISODE: 192 MB per tab held only part of a 294 MB episode; the oldest pieces (piece 0 = the file's start and index first) were thrown out, so
+   * reopening the video started from nothing. Now 768 MB per tab / 1.5 GB in all (still dropped when the tab closes or reloads), and piece 0 of a file goes last. */
+  for(const [old,x] of [...meta].sort((a,b)=>((a[1].part===0)-(b[1].part===0))||(a[1].at-b[1].at))){
    if(total+b.byteLength<=MAX_TOTAL&&used()+b.byteLength<=MAX_TAB)break;
    if(x.tab===tab||total+b.byteLength>MAX_TOTAL)await forget(old);
   }
   if(total+b.byteLength>MAX_TOTAL||used()+b.byteLength>MAX_TAB)return {ok:false,reason:'limit'};
-  const db=await open();await txn(db,'readwrite',s=>s.put(b,k));meta.set(k,{tab,size:b.byteLength,at:now});total+=b.byteLength;return {ok:true};
+  const db=await open();await txn(db,'readwrite',s=>s.put(b,k));meta.set(k,{tab,size:b.byteLength,at:now,part});total+=b.byteLength;return {ok:true};
  });}
  async function get(tab,key,part){await startup;await serial;const k=id(tab,key,part),x=meta.get(k);if(!x)return {ok:false};
   const db=await open();const bytes=await txn(db,'readonly',s=>s.get(k));if(!(bytes instanceof ArrayBuffer))return {ok:false};x.at=Date.now();return {ok:true,bytes};}

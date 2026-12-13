@@ -1055,6 +1055,11 @@ const hibVideoDiag=(event,detail={})=>{
     /* 3.0.7.29: a page script (Reddit video, hib_reddit_video.js) may already know the video file of this card (Reddit's own post data, a RedGIFs link): then no hidden scan tab is needed */
     if(destination&&requestedEpisodeKey&&typeof window.__hibExternalSource==='function'){
      let pre=null;try{pre=await window.__hibExternalSource(card.element,destination);}catch(_){}
+     /* HIB395_EXTERNAL_SOURCE_MUST_ANSWER: an address handed over by a page's own data (a site API, a post's JSON) was marked '−' without ever being asked; a server that is
+      * down (Sankaku's s. host) still got the mark and the player then waited forever. It must answer now (same check as a saved address; no answer within 2.5 s or
+      * refused = not verified). Not answering = the normal scan of the card's page runs instead (it finds the address the page itself plays). */
+     if(pre&&pre.url){let ans=null;try{ans=await browser.runtime.sendMessage({type:'hib-rc326-verify-url',url:pre.url,referrer:pre.referrer||destination});}catch(_){}
+      if(!(ans&&ans.alive===true)){console.info('[HIB 3.2.395]',{status:'EXTERNAL_SOURCE_NOT_ANSWERING',host:(()=>{try{return new URL(pre.url).hostname;}catch(_){return '';}})(),http:ans&&ans.status!=null?ans.status:null,why:ans&&(ans.reason||ans.error)||''});pre=null;}}
      if(pre&&pre.url&&card.element.isConnected&&verifiedDestinationKey(card)===requestedEpisodeKey&&cacheMediaForCard(card,{card:card.element,destination,source:pre.url,referrer:pre.referrer||'',kind:pre.format||'mp4',engine:null,episodeId:null})){
       clearSpinner();showIndicator(card,'\u2212','Verified media \u2014 right click to play (HIB player)');
       console.info('[HIB Reddit video]',{status:'EXTERNAL_SOURCE_READY',destination,source:pre.url});
@@ -1147,8 +1152,10 @@ const hibVideoDiag=(event,detail={})=>{
 
   },delay*1000);
  }
- window.addEventListener('pointerover',e=>{const card=cardOf(e);if(card)enter(card);},true);
- window.addEventListener('pointermove',e=>{const card=cardOf(e);if(card?.element!==hovered?.element)enter(card);},true);
+/* HIB395_POPUP_PAUSES_HOVER: no hover action while HIB's toolbar panel is open over this tab (10 min safety limit) */
+if(!window.__hibPopupListen){window.__hibPopupListen=true;window.__hibPopupOpenUntil=0;browser.runtime.onMessage.addListener(m=>{if(m&&m.type==='hib-popup-state')window.__hibPopupOpenUntil=m.open?Date.now()+600000:0;});}
+ window.addEventListener('pointerover',e=>{if(Date.now()<window.__hibPopupOpenUntil)return;const card=cardOf(e);if(card)enter(card);},true);
+ window.addEventListener('pointermove',e=>{if(Date.now()<window.__hibPopupOpenUntil)return;const card=cardOf(e);if(card?.element!==hovered?.element)enter(card);},true);
  window.addEventListener('pointerout',e=>{if(!hovered?.element||hovered.element.contains(e.relatedTarget))return;
   /* RC453: a site's own hover layer (info card / preview inserted outside the card's element) takes the pointer without the pointer having left the card: only leave when no card is under the pointer any more */
   try{const under=stage()?.cardAtPoint(e.clientX,e.clientY);if(under?.element&&under.element===hovered.element)return;}catch(_){}

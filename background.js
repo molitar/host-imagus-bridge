@@ -194,7 +194,7 @@ browser.runtime.onMessage.addListener(msg=>{
  })();
  return Promise.resolve({ok:true});
 });
-const HIB3163_FINDER="(()=>{\nconst NODES={n:0},DEADLINE=Date.now()+120;/* 3.1.142: one shared budget (nodes and 120 ms) for the whole read: walking every page global froze heavy pages */\nconst HEIGHTS=[144,240,320,360,480,540,576,720,1080,1440,2160,4320];\n const urlOf=o=>{for(const k of ['videoUrl','url','file','src']){let v;try{v=o[k];}catch(_){}if(typeof v==='string'&&v)return v;}return '';};\n const heightOf=(o,u)=>{\n  let q;for(const k of ['quality','height','res','label']){try{q=o[k];}catch(_){}if(q!==undefined&&q!==null&&typeof q!=='object')break;q=undefined;}\n  let h=Number(String(q===undefined?'':q).match(/(\\d{3,4})/)?.[1]||0);\n  if(!h){h=Number(/(?:^|[/_-])(\\d{3,4})[pP]?_/.exec(u)?.[1]||0);}\n  return HEIGHTS.includes(h)?h:0;\n };\n const entry=o=>{\n  if(!o||typeof o!=='object')return null;\n  const raw=urlOf(o);if(!raw)return null;\n  let u;try{u=new URL(raw.split(String.fromCharCode(92)+'/').join('/'),location.href);}catch(_){return null;}\n  if(u.protocol!=='https:')return null;\n  const h=heightOf(o,u.pathname);if(!h)return null;\n  const ext=(/[.](m3u8|mpd|mp4|webm|m4v)$/i.exec(u.pathname)||[])[1];\n  if(!ext)return null;\n  return {url:u.href,res:h,format:ext.toLowerCase()==='m3u8'?'hls':ext.toLowerCase()==='mpd'?'dash':'file'};\n };\n const find=(root)=>{\n  const seen=new WeakSet(),found=new Map();\n  const walk=(v,d)=>{\n   if(NODES.n++>14000||Date.now()>DEADLINE||d>8||!v||typeof v!=='object')return;\n   try{if(seen.has(v))return;seen.add(v);}catch(_){return;}\n   if(Array.isArray(v)||(typeof v.length==='number'&&v.length>1&&v.length<64)){\n    const list=[];for(let i=0;i<v.length;i++){const e=entry(v[i]);if(e)list.push(e);}\n    if(list.length>=2||list.length===1&&false){for(const e of list){const k=e.format+'|'+e.res;if(!found.has(k))found.set(k,e);}}\n   }\n   let keys=[];try{keys=Object.keys(v);}catch(_){return;}\n   for(const k of keys.slice(0,80)){let c;try{c=v[k];}catch(_){continue;}if(c&&typeof c==='object')walk(c,d+1);}\n  };\n  walk(root,0);\n  return [...found.values()];\n };\n const topKeys=()=>{\n  let w=null;try{w=window.wrappedJSObject||window;}catch(_){w=window;}\n  const out=[];let names=[];try{names=Object.getOwnPropertyNames(w);}catch(_){}\n  for(const n of names.slice(0,4000)){\n   if(/^(?:window|document|self|top|parent|frames|location|history|navigator|screen|performance|localStorage|sessionStorage|indexedDB|caches|console|chrome|browser|crypto|customElements|visualViewport|speechSynthesis|webkit.*)$/.test(n))continue;\n   let v;try{v=w[n];}catch(_){continue;}\n   if(v&&typeof v==='object')out.push(v);\n  }\n  return out;\n };\n \n const all=new Map();\n for(const root of topKeys())for(const e of find(root)){const k=e.format+'|'+e.res;if(!all.has(k))all.set(k,e);}\n return {href:location.href,list:[...all.values()].sort((x,y)=>y.res-x.res)};\n})()";
+const HIB3163_FINDER="(()=>{\nconst NODES={n:0},DEADLINE=Date.now()+120;/* 3.1.142: one shared budget (nodes and 120 ms) for the whole read: walking every page global froze heavy pages */\nconst HEIGHTS=[144,240,320,360,480,540,576,720,1080,1440,2160,4320];\n const urlOf=o=>{for(const k of ['videoUrl','url','file','src']){let v;try{v=o[k];}catch(_){}if(typeof v==='string'&&v)return v;}return '';};\n const heightOf=(o,u)=>{\n  let q;for(const k of ['quality','height','res','label','size']){try{q=o[k];}catch(_){}if(q!==undefined&&q!==null&&typeof q!=='object')break;q=undefined;}\n  let h=Number(String(q===undefined?'':q).match(/(\\d{3,4})/)?.[1]||0);\n  if(!h){h=Number(/(?:^|[/_-])(\\d{3,4})[pP]?_/.exec(u)?.[1]||0);}\n  return HEIGHTS.includes(h)?h:0;\n };\n const entry=o=>{\n  if(!o||typeof o!=='object')return null;\n  const raw=urlOf(o);if(!raw)return null;\n  let u;try{u=new URL(raw.split(String.fromCharCode(92)+'/').join('/'),location.href);}catch(_){return null;}\n  if(u.protocol!=='https:')return null;\n  const h=heightOf(o,u.pathname);if(!h)return null;\n  const ext=(/[.](m3u8|mpd|mp4|webm|m4v)$/i.exec(u.pathname)||[])[1];\n  if(!ext)return null;\n  return {url:u.href,res:h,format:ext.toLowerCase()==='m3u8'?'hls':ext.toLowerCase()==='mpd'?'dash':'file'};\n };\n const find=(root)=>{\n  const seen=new WeakSet(),found=new Map();\n  const walk=(v,d)=>{\n   if(NODES.n++>14000||Date.now()>DEADLINE||d>8||!v||typeof v!=='object')return;\n   try{if(seen.has(v))return;seen.add(v);}catch(_){return;}\n   if(Array.isArray(v)||(typeof v.length==='number'&&v.length>1&&v.length<64)){\n    const list=[];for(let i=0;i<v.length;i++){const e=entry(v[i]);if(e)list.push(e);}\n    if(list.length>=2||list.length===1&&false){for(const e of list){const k=e.format+'|'+e.res;if(!found.has(k))found.set(k,e);}}\n   }\n   let keys=[];try{keys=Object.keys(v);}catch(_){return;}\n   for(const k of keys.slice(0,80)){let c;try{c=v[k];}catch(_){continue;}if(c&&typeof c==='object')walk(c,d+1);}\n  };\n  walk(root,0);\n  return [...found.values()];\n };\n const topKeys=()=>{\n  let w=null;try{w=window.wrappedJSObject||window;}catch(_){w=window;}\n  const out=[];let names=[];try{names=Object.getOwnPropertyNames(w);}catch(_){}\n  for(const n of names.slice(0,4000)){\n   if(/^(?:window|document|self|top|parent|frames|location|history|navigator|screen|performance|localStorage|sessionStorage|indexedDB|caches|console|chrome|browser|crypto|customElements|visualViewport|speechSynthesis|webkit.*)$/.test(n))continue;\n   let v;try{v=w[n];}catch(_){continue;}\n   if(v&&typeof v==='object')out.push(v);\n  }\n  return out;\n };\n \n /* HIB395_SOURCE_TAG_QUALITIES: players that put every resolution as <source src size|res|label> tags in the video (Plyr, MediaElement, video.js markup) */\n const domList=()=>{const out=new Map();for(const v of document.querySelectorAll('video')){const ss=[...v.querySelectorAll('source[src]')];if(ss.length<2)continue;for(const s of ss){let u;try{u=new URL(s.getAttribute('src')||'',location.href);}catch(_){continue;}if(u.protocol!=='https:')continue;const q=s.getAttribute('size')||s.getAttribute('res')||s.getAttribute('data-res')||s.getAttribute('data-quality')||s.getAttribute('label')||s.getAttribute('title')||'';const h=Number(String(q).match(/(\\d{3,4})/)?.[1]||0);if(!HEIGHTS.includes(h))continue;const t=(s.getAttribute('type')||'').toLowerCase();const ext=((/[.](m3u8|mpd|mp4|webm|m4v)$/i.exec(u.pathname)||[])[1]||(/mpegurl/.test(t)?'m3u8':/dash/.test(t)?'mpd':/mp4|webm/.test(t)?'mp4':'')).toLowerCase();if(!ext)continue;const f=ext==='m3u8'?'hls':ext==='mpd'?'dash':'file';const k=f+'|'+h;if(!out.has(k))out.set(k,{url:u.href,res:h,format:f});}}return [...out.values()];};\n const all=new Map();\n for(const e of domList()){const k=e.format+'|'+e.res;if(!all.has(k))all.set(k,e);}\n for(const root of topKeys())for(const e of find(root)){const k=e.format+'|'+e.res;if(!all.has(k))all.set(k,e);}\n return {href:location.href,list:[...all.values()].sort((x,y)=>y.res-x.res)};\n})()";
 browser.runtime.onMessage.addListener(msg=>{
  if(msg?.type!=='hib-3162-page-qualities')return undefined;
  try{
@@ -222,6 +222,28 @@ browser.runtime.onMessage.addListener(msg=>{
  return Promise.resolve({ok:true,state:hibQState.get(qk)||null,found:(hib3162Pages.get(qk)||null)&&{list:hib3162Pages.get(qk).list,ageMs:Date.now()-hib3162Pages.get(qk).at}});
 });
 
+/* HIB395_KVS_REDIRECT_ENTRY helper: the media files (video_url / video_alt_url[N] with their _text labels) of one KVS page, fetched fresh (short-lived tokens). */
+async function hibKvsFollow(href){
+ const ctl=new AbortController();const tm=setTimeout(()=>ctl.abort(),12000);
+ const r=await fetch(href,{credentials:'include',cache:'no-store',signal:ctl.signal});clearTimeout(tm);
+ const html=(await r.text()).slice(0,1500000).split(String.fromCharCode(92)+'/').join('/');
+ const out=[],seen=new Set(),re=/video_((?:alt_)?url[0-9]*):\s*'(https?:[^']+)'/g;let m;
+ while((m=re.exec(html))&&out.length<8){
+  const url=m[2];if(seen.has(url))continue;seen.add(url);
+  let uu;try{uu=new URL(url);}catch(_){continue;}
+  if(uu.protocol!=='https:'||!/\.(?:mp4|m4v|webm|mov|mkv)\/?(?:[?#]|$)/i.test(uu.pathname))continue;
+  if(new RegExp('video_'+m[1]+'_redirect:\\s*\'1\'').test(html))continue;
+  const lm=new RegExp('video_'+m[1]+'_text:\\s*\'([^\']*)\'').exec(html);const label=lm?lm[1].trim():'';
+  const rn=/([0-9]{3,4})p?/.exec(label)||/_([0-9]{3,4})p?[.]mp4/.exec(url);if(!rn)continue;
+  out.push({url,label:rn[1]+'p',res:Number(rn[1])});
+ }
+ /* HIB395_KVS_DROP_REMOVED: the full page can still list a file the site has since removed. Each file gets one tiny request (first byte only);
+  * a file that answers 404 / 410 is not offered. Any other answer (even 403 without the page as referrer) keeps it: the player's own fallback covers the rest. */
+ const alive=await Promise.all(out.map(async v=>{try{const c=new AbortController();const t=setTimeout(()=>c.abort(),6000);const r=await fetch(v.url,{method:'GET',headers:{Range:'bytes=0-0'},credentials:'include',cache:'no-store',signal:c.signal});clearTimeout(t);try{c.abort();}catch(_){}return !(r.status===404||r.status===410);}catch(_){return true;}}));
+ const kept=out.filter((v,i)=>alive[i]);
+ if(kept.length!==out.length)console.info('[HIB 3.2.395]',{status:'KVS_REMOVED_FILES_DROPPED',dropped:out.filter((v,i)=>!alive[i]).map(v=>v.label)});
+ return kept;
+}
 /* 3.0.1: the resolution list of a KVS player page (video_url / video_alt_url / video_alt_url2 + the _text labels). Fetched fresh when the HIB player opens, because the
  * addresses carry short-lived tokens. Read-only: only an https page, 12 s limit, nothing stored. */
 browser.runtime.onMessage.addListener((msg,sender)=>{
@@ -276,7 +298,7 @@ browser.runtime.onMessage.addListener((msg,sender)=>{
       return {ok:true,variants:out};
     }
 
-   const re=/video_((?:alt_)?url[0-9]*):\s*'(https?:[^']+)'/g;let m;
+   const re=/video_((?:alt_)?url[0-9]*):\s*'(https?:[^']+)'/g;let m;let kvsRedirect='';
    while((m=re.exec(html))){
     const url=m[2];if(seen.has(url))continue;seen.add(url);
     /* HIB394_KVS_URL_NOT_MEDIA: a KVS-style page's primary video_url entry can be the page's OWN address (a
@@ -286,10 +308,17 @@ browser.runtime.onMessage.addListener((msg,sender)=>{
      * and failed. Generic guard, no site names: an entry must look like an actual media address - a recognized
      * video extension, or at least not be the page being scanned itself. */
     try{const uu=new URL(url);if(uu.href===page.href||(!/\.(?:mp4|m4v|webm|mov|mkv|m3u8)\/?(?:[?#]|$)/i.test(uu.pathname)&&uu.pathname.replace(/\/$/,'')===page.pathname.replace(/\/$/,'')))continue;}catch(_){continue;}
+    /* HIB395_KVS_REDIRECT_ENTRY: an embed's extra "quality" can be a link to the site's full video page (video_alt_url_redirect: '1', labelled e.g. 1080p) - an
+     * upsell, not a file. It is not offered; the linked page (same site only) is read instead when the embed itself lists fewer than two real files. */
+    if(new RegExp('video_'+m[1]+'_redirect:\\s*\'1\'').test(html)||(!/\.(?:mp4|m4v|webm|mov|mkv|m3u8)\/?(?:[?#]|$)/i.test(new URL(url).pathname)&&!/\/get_file\//i.test(new URL(url).pathname)&&!/[.][a-z0-9]{2,5}$/i.test(new URL(url).pathname.replace(/\/$/,'')))){try{const ru=new URL(url);if(ru.protocol==='https:'&&(ru.hostname===page.hostname||ru.hostname.endsWith('.'+page.hostname)||page.hostname.endsWith('.'+ru.hostname)))kvsRedirect=kvsRedirect||ru.href;}catch(_){}continue;}
     const lm=new RegExp('video_'+m[1]+'_text:\\s*\'([^\']*)\'').exec(html);
     const label=lm?lm[1].trim():'';
     const rn=/([0-9]{3,4})p?/.exec(label)||/_([0-9]{3,4})p?[.]mp4/.exec(url);
     out.push({url,label,res:rn?Number(rn[1]):0});
+   }
+   if(out.length<2&&kvsRedirect&&!msg.followed){
+    const sub=await hibKvsFollow(kvsRedirect).catch(()=>null);
+    if(sub&&sub.length>=2){console.info('[HIB 3.2.395]',{status:'KVS_REDIRECT_FOLLOWED',to:new URL(kvsRedirect).pathname.slice(0,60),qualities:sub.map(v=>v.label)});return {ok:true,variants:sub.sort((x,y)=>y.res-x.res),dbg:{source:'kvs-redirect-page',count:sub.length}};}
    }
    /* 3.1.122 (from 3.1.55): JS-CONFIGURED PLAYER QUALITY LIST (generic by player type, no site names). Many players write their qualities into the page as a list of small objects, each with a
     * quality / height and an address (videoUrl, url, file, src); some put only ONE entry flagged "remote" that points at a JSON list of the same objects. Direct video files
@@ -1184,7 +1213,11 @@ const hibRc133ResolveMedia=(msg,sender)=>{
    browser.tabs.onCreated.addListener(hibPopListener);
    /* 3.1.115: a site that answers the scan's click with a login / advert POP-UP WINDOW (xanimeporn: Patreon login) is closed at once. Only a window of type popup that appears while the scan is running and is not the scan window itself. */
    hibPopWin=w=>{if(!popup||w.id===popup.id||w.type!=='popup')return;if(Date.now()<hibQCreatingUntil||hibQProbeWins.has(w.id))return;   /* 3.1.150: not the window of the quality probe */
-    console.info('[HIB RC346]',{status:'AD_WINDOW_CLOSED',type:w.type});browser.windows.remove(w.id).catch(()=>{});};
+    /* HIB395_ONLY_SCAN_PAGE_POPUPS: EVERY new popup window used to be closed while a scan ran - also other add-ons' own windows (Update Scanner checks pages in a
+     * popup window: "the scan window was closed before the page loaded"). Only a popup whose tab was opened BY the scanned page (openerTabId = the scan tab) is closed. */
+    const wid=w.id;setTimeout(async()=>{try{const ts=await browser.tabs.query({windowId:wid});
+     if(ts.some(t=>t.openerTabId===probe)){console.info('[HIB RC346]',{status:'AD_WINDOW_CLOSED',type:w.type});browser.windows.remove(wid).catch(()=>{});}
+     else console.info('[HIB RC346]',{status:'POPUP_NOT_FROM_SCAN_LEFT_OPEN'});}catch(_){}},60);};
    try{browser.windows.onCreated.addListener(hibPopWin);}catch(_){}
    const hibIsEpisode=u=>{try{const x=new URL(u),t=new URL(target.href);const np=q=>q.pathname.replace(/[/]+$/,'');return x.origin===t.origin&&np(x)===np(t)&&x.search===t.search;}catch(_){return false;}};
    const hibKillStray=(tabId,why)=>{console.info('[HIB RC346]',{status:'STRAY_EPISODE_TAB_CLOSED',why});browser.tabs.remove(tabId).catch(()=>{});
@@ -2060,6 +2093,15 @@ const hibRc133ResolveMedia=(msg,sender)=>{
    hibRc343ScheduleLogWrite();
    if(hibStrayUpd)browser.tabs.onUpdated.removeListener(hibStrayUpd);
    if(hibStrayAct)browser.tabs.onActivated.removeListener(hibStrayAct);
+   /* HIB395_FINAL_QUALITY_READ: the timed page-quality reads (1.2/3.5/7 s) can all miss a list the page builds late (an app that adds its
+    * <source size> tags a few seconds in) because the scan tab is closed as soon as the video is found. One last read right before it closes (0.8 s cap). */
+   if(hibGuardProbe!==null&&!hibQKeep){try{
+    const res=await Promise.race([browser.tabs.executeScript(hibGuardProbe,{code:HIB3163_FINDER,allFrames:true}),new Promise(r=>setTimeout(()=>r(null),800))]);
+    const merged=new Map();let hrefTop='';
+    for(const r0 of (Array.isArray(res)?res:[])){if(!r0||!Array.isArray(r0.list))continue;if(!hrefTop&&r0.href)hrefTop=r0.href;for(const e of r0.list){if(e&&typeof e.url==='string'&&/^https:/i.test(e.url)&&Number.isInteger(e.res)&&/^(?:hls|dash|file)$/.test(e.format)){const k=e.format+'|'+e.res;if(!merged.has(k))merged.set(k,e);}}}
+    const list=[...merged.values()].slice(0,24);
+    if(list.length>=2){for(const k of new Set([hib3154Key(target.href),hib3154Key(hrefTop||target.href)]))hib3162Pages.set(k,{list,at:Date.now()});console.info('[HIB 3.2.395]',{status:'FINAL_PAGE_QUALITIES_KEPT',resolutions:list.map(e=>e.res)});}
+   }catch(_){}}
    // The scan tab is closed as soon as the scan ends; the browser then returns to the tab it was opened from.
    if(popup?.isTab&&hibGuardProbe!==null&&!hibQKeep)await browser.tabs.remove(hibGuardProbe).catch(()=>{});
    // RC119: release the temporary pop-under on success, failure, or cancellation.
@@ -2857,3 +2899,20 @@ browser.runtime.onMessage.addListener((msg)=>{
  * toolbar "Clear HIB video cache" button. */
 /* RC449: the verified-video cache is kept across browser restarts (entries expire by age / address expiry); only the toolbar button clears it. */
 /* ===== END VIDEO SECTION - BACKGROUND (video parts of background.js) - VIDEO FINAL (RC507) ===== */
+
+/* HIB395_POPUP_PAUSES_HOVER: the toolbar panel's open/closed state is passed to the tab under it (all frames) */
+browser.runtime.onConnect.addListener(port=>{
+ if(port.name!=='hib-popup-open')return;
+ let tab=null;
+ port.onMessage.addListener(m=>{if(Number.isInteger(m&&m.tab)){tab=m.tab;browser.tabs.sendMessage(tab,{type:'hib-popup-state',open:true}).catch(()=>{});}});
+ port.onDisconnect.addListener(()=>{if(tab!=null)browser.tabs.sendMessage(tab,{type:'hib-popup-state',open:false}).catch(()=>{});});
+});
+
+/* HIB395_CLEAR_ALL_SITE_DATA: the Tools "Clear Site Test Data" button also empties what the background holds in memory for the site */
+browser.runtime.onMessage.addListener(msg=>{
+ if(msg?.type!=='hib-clear-site-memory')return undefined;
+ const host=String(msg.host||'').toLowerCase().replace(/^www\./,'');let removed=0;
+ const same=k=>{try{return new URL(String(k)).hostname.toLowerCase().replace(/^www\./,'')===host;}catch(_){return String(k).toLowerCase().replace(/^www\./,'')===host;}};
+ for(const m of [hib3154Variants,hib3162Pages,hibQState])for(const k of [...m.keys()])if(same(k)){m.delete(k);removed++;}
+ return Promise.resolve({ok:true,removed});
+});

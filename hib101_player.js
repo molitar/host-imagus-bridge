@@ -188,6 +188,7 @@ function targetLead(){const L=window.hibCompanionOrig?((video.currentTime||0)<1?
     /* 3.1.97: the FFmpeg companion's stream is converted at about 2x speed: start (and resume after a seek) with 8 s ahead instead of 20 s */
  const d=video.duration,t=video.currentTime||0;return Number.isFinite(d)&&d>0?Math.min(L,Math.max(0,d-t)):L;}
 function bufferedAheadSec(){const t=video.currentTime||0;for(let i=0;i<video.buffered.length;i++){const a=video.buffered.start(i),b=video.buffered.end(i);if(a<=t+2&&b>=t)return b-Math.max(t,a);   /* RC457: the first range of some files starts a moment after 0 (it used to count as 'nothing buffered' and held the start gate for 45 s) */}return 0;}
+let gateNoDataSince=0;
 function clearGate(){if(gateTimer){clearInterval(gateTimer);gateTimer=null;}}
 function playWhenBuffered(){
  clearGate();
@@ -199,6 +200,11 @@ function playWhenBuffered(){
   const lead=bufferedAheadSec(),d=video.duration,waited=Date.now()-began;
   /* 3.1.118: 'whole file buffered' only when the range that holds the PLAYHEAD reaches the end. The browser also reads the MP4 index at the end of the file, which shows up as a tiny extra range at the end; the last range alone made the gate think everything was buffered and playback started with 0.1 s ahead (xanimeporn). */
   const full=Number.isFinite(d)&&d>0&&(()=>{const ct=video.currentTime||0;for(let i=0;i<video.buffered.length;i++){if(video.buffered.start(i)<=ct+2&&video.buffered.end(i)>=d-0.5)return true;}return false;})();
+  /* HIB395_GATE_NO_DATA_FRESH: a saved address whose host never answers (its check timed out = "inconclusive", opened anyway) left the player here for good: the video stays
+   * paused while it buffers, and every stall / start-stall recovery skips a paused video. No data at all after 10 s = ask the page for a fresh address (once per 45 s). */
+  /* HIB395_GATE_NO_DATA_SINCE: counted from when the video LAST had no data, not from the gate's start - a reconnect empties the video for a moment and fired this 83 ms later */
+  if(video.readyState===0&&!video.buffered.length){if(!gateNoDataSince)gateNoDataSince=Date.now();}else gateNoDataSince=0;
+  if(gateNoDataSince&&Date.now()-gateNoDataSince>10000&&!window.hibCompanionOrig){gateNoDataSince=0;needFresh('gate-no-data');}
   if(window.hibCompanionOrig&&!full&&lead<targetLead())message.textContent=hibCompText(targetLead());
   if(lead>=targetLead()||full){
    if(Date.now()<hibQualityHoldUntil){message.textContent='Finding best quality...';return;}   // 3.1.160: buffered enough, but still give the page-quality-menu probe its capped window first
@@ -1135,6 +1141,24 @@ function clearResumeAtStart(){
  trace('USER_RESTART_FROM_ZERO',{key:id});
 }
 video.addEventListener('timeupdate',()=>saveResume(false));
+/* HIB395_SERVER_SLOW_NOTICE: when the video's own server is the problem (one hentaisea file: the server stopped sending and refused extra requests), the player used to
+ * show "Buffering..." for ever. While the player is trying to play (playing, waiting to start, or seeking) and NO new video data arrives for 30 s, or the server keeps
+ * refusing requests (429), a plain message tells the user to close the video and try later. It goes away by itself as soon as data flows again. */
+{let slowSig='',slowAt=Date.now(),slowShown=false;
+ const SLOW_TEXT='The site\'s video server isn\'t responding right now. Please close the video and try again later.';
+ setInterval(()=>{try{
+  if(!started||video.ended){slowAt=Date.now();slowShown=false;return;}
+  let bsum=0;for(let i=0;i<video.buffered.length;i++)bsum+=video.buffered.end(i)-video.buffered.start(i);
+  let held=0;try{if(fcMap)for(const x of fcMap)if(x)held++;}catch(_){}   // the local copy's pieces count as data arriving too (the browser's own download can be stuck while the copy works)
+  const sig=Math.floor((video.currentTime||0)*2)+'|'+Math.round(bsum*2)+'|'+video.readyState+'|'+held;
+  if(sig!==slowSig){slowSig=sig;slowAt=Date.now();if(slowShown){slowShown=false;if(message.textContent===SLOW_TEXT)message.textContent='';trace('SERVER_SLOW_NOTICE_CLEARED',{});}return;}
+  const trying=!video.paused||!!gateTimer||video.seeking;
+  const refused=rlActive()&&rl.hits>=8;
+  if(trying&&(refused||(video.readyState<3&&Date.now()-slowAt>30000))){
+   if(!slowShown){slowShown=true;trace('SERVER_SLOW_NOTICE',{why:refused?'rate-limited':'no-data-30s',hits:rl.hits,pos:Math.round(video.currentTime),rs:video.readyState,seeking:video.seeking});send('status',{code:'SERVER_SLOW',detail:SLOW_TEXT});}
+   if(message.textContent!==SLOW_TEXT)message.textContent=SLOW_TEXT;
+  }
+ }catch(_){}},2000);}
 video.addEventListener('pause',()=>saveResume(true));
 window.addEventListener('pagehide',()=>saveResume(true));
 /* RC457: RESUME is applied only once the video is really PLAYING from the start (never while the start gate waits or while the first data is loading), and it is
@@ -1387,10 +1411,13 @@ function videoErrorFallthrough(){
   * like the picture jumping back to an older scene. reviveDirect() already asks for a fresh
   * address itself once its own direct reloads stop working (see its rvTries>=2 check), so
   * nothing is lost by not asking again here. */
- if(engine==='html5'&&err&&(err.code===2||err.code===4))needFresh('error '+err.code);
- if(rvAlive()&&!rvBusy&&err&&reviveDirect('error '+err.code))return;
+ if(hibAutoQualityFallback&&err&&err.code===4){hibAutoQualitySettling=false;hibAutoQualitySettleTries=9;}   // HIB395: a missing higher file (code 4) goes straight to the fallback below, no reconnect rounds
+ else if(engine==='html5'&&err&&(err.code===2||err.code===4))needFresh('error '+err.code);
+ if(!(hibAutoQualityFallback&&err&&err.code===4)&&rvAlive()&&!rvBusy&&err&&reviveDirect('error '+err.code))return;
  if(hibAutoQualitySettling&&hibAutoQualitySettleTries++<3){status('BUFFERING','Checking available resolutions...');trace('AUTO_QUALITY_SETTLE_RETRY',{code:err?.code,tries:hibAutoQualitySettleTries});return;}
  hibAutoQualitySettling=false;
+ /* HIB395_AUTO_QUALITY_FALLBACK: the higher quality picked automatically does not play (removed from the site, refused): go back to the address that was playing before it. */
+ if(hibAutoQualityFallback&&lastSource&&hibPathKey(lastSource.url)!==hibPathKey(hibAutoQualityFallback.url)){const fb=hibAutoQualityFallback;hibAutoQualityFallback=null;trace('AUTO_QUALITY_FALLBACK',{code:err?.code,to:fb.label});try{const sel=$('hibRes');if(sel){for(const o of [...sel.options])if(o.value&&hibPathKey(o.value)!==hibPathKey(fb.url)&&hibPathKey(o.value)===hibPathKey(lastSource.url))o.remove();}}catch(_){}hibSwitchSource(fb.url,fb.label,{fallback:true});return;}
  status('MEDIA_ERROR','Media could not be decoded or fetched');
  send('error',{code:'MEDIA_ERROR',detail:String(err?.code||'unknown')});
 }
@@ -1474,8 +1501,19 @@ async function fullCacheStart(url){
    * the first frame. The corrected index (hibMp4Fix) is built from the first piece + a few hundred small reads and is used in every local copy made below. */
   let moovTail=null;   // 3.1.102: for a file whose index (moov) sits at the END: {off, bytes}; the partial local copy appends it at its real position
   let plain=null;   // plain: the parsed index of a file whose index needs no repair (3.1: used to play from the local copy during stalls)
+  let idxBusy=0;   // HIB395: index reads in flight
   const readBytes=async(o,l)=>{const k0=Math.floor(o/CH),k1=Math.floor((o+l-1)/CH);if(k0===k1&&parts[k0]){const a0=o-k0*CH;return parts[k0].subarray(a0,a0+l);}
-   const r=await fetch(fcLiveUrl||url,{headers:{Range:'bytes='+o+'-'+(o+l-1)}});if(r.status===429)rlNote(r,'index');if(r.status!==206)throw Error('status '+r.status);return new Uint8Array(await r.arrayBuffer());};
+   /* HIB395_INDEX_READS_OBEY_RATE_LIMIT: the sync scan runs 6 readers that swallow errors, so a 429 went straight on to the next read (hentaisea: 54 x 429 in 2 s, the
+    * wait grew to 60 s but nothing waited). A read now waits while the server's quiet window is open, uses at most rl.cap connections, and repeats itself after a 429. */
+   if(k0===k1){const disk=await hib306Cache.get(hib306FileKey,k0);if(disk?.byteLength===Math.min(CH,total-k0*CH)){const a0=o-k0*CH;return disk.subarray(a0,a0+l);}}   // HIB395: a piece kept from an earlier viewing (tab cache) answers without the server
+   for(let attempt=0;;attempt++){
+    while(!fcAbort&&(rlActive()||idxBusy>=rl.cap))await new Promise(res=>setTimeout(res,rlActive()?Math.min(1000,Math.max(50,rl.until-Date.now())):50));
+    if(fcAbort)throw Error('aborted');
+    if(k0===k1&&parts[k0]){const a0=o-k0*CH;return parts[k0].subarray(a0,a0+l);}   // HIB395: the copy fetched this piece while the read waited
+    idxBusy++;let r;try{r=await fetch(fcLiveUrl||url,{headers:{Range:'bytes='+o+'-'+(o+l-1)}});}finally{idxBusy--;}
+    if(r.status===429){rlNote(r,'index');if(attempt<4)continue;}
+    if(r.status!==206)throw Error('status '+r.status);return new Uint8Array(await r.arrayBuffer());
+   }};
   /* 3.1.102 INDEX AT THE END. hibMp4Fix.analyze only reads an index that is in front of the media data, so a file with its index at the end (very common) never got a partial local copy and a
    * jump into the green stalled until the WHOLE copy was done. The top-level boxes are walked with small reads (ftyp, mdat ... moov), the index is read once, and a copy of it placed in front of a
    * dummy media box is given to the same parser. The local copy then holds the real pieces, zeros where nothing is held, and the real index at the end of the file at its real position. */
@@ -1502,6 +1540,14 @@ async function fullCacheStart(url){
   const prepFix=async()=>{try{
    for(let i=0;i<200&&!parts[0]&&!fcAbort;i++)await new Promise(res=>setTimeout(res,300));if(!parts[0]||fcAbort||!window.hibMp4Fix)return;
    const info=hibMp4Fix.analyze(parts[0]);if(!info){await tailIndex();fcFixState='none';trace('MP4_INDEX_OK',{info:!!plain,tail:!!moovTail});return;}if(!info.needsFix){plain=info;fcFixState='none';trace('MP4_INDEX_OK',{info:true});return;}
+   trace('MP4_SYNC_SCAN_START',{samples:info.n,syncsInFile:info.stssCount});
+   /* HIB395_SYNC_NEAR_PLAYHEAD_FIRST: a resumed start (hentaisea 226 s: 1 jump point in 33 977 frames) waited for the whole-file scan (~300 reads, over 80 s on a
+    * rate-limited server). The 30 s before to 90 s after the playhead are scanned first (a few dozen reads) and used at once; the whole-file scan then replaces it. */
+   if((video.currentTime||0)>5){try{const fps=info.fps||24,s0=Math.floor((video.currentTime||0)*fps);
+    const near=await hibMp4Fix.findSyncs(info,readBytes,{range:[s0-Math.ceil(30*fps),s0+Math.ceil(90*fps)]});
+    if(!fcAbort&&near.length>1){const pn=hibMp4Fix.patch(parts[0],info,near);if(pn){fix={info,syncs:near,head:pn.head,origLen:pn.origLen};fcFixState='ok';trace('MP4_SYNC_FIXED_NEAR',{syncs:near.length,at:Math.round(video.currentTime)});}}
+   }catch(e){trace('MP4_SYNC_NEAR_ERROR',{error:String(e)});}}
+   if(fcAbort)return;
    const syncs=await hibMp4Fix.findSyncs(info,readBytes,{trace:x=>trace('MP4_SYNC_SCAN',x)});if(fcAbort)return;
    const pt=hibMp4Fix.patch(parts[0],info,syncs);if(!pt){fcFixState='failed';trace('MP4_PATCH_FAILED');return;}
    fix={info,syncs,head:pt.head,origLen:pt.origLen};fcFixState='ok';trace('MP4_SYNC_FIXED',{syncs:syncs.length,was:info.stssCount,delta:pt.delta});
@@ -1526,7 +1572,7 @@ async function fullCacheStart(url){
   /* 3.1 SLOW-PER-CONNECTION SERVERS (rule34video: ~300 KB/s per request while the video needs ~330 KB/s; parallel requests each keep the full speed).
    * The speed of finished pieces is measured; when a connection is slower than 1.5x the video's own data rate the copy no longer steps aside while playback stalls
    * (it is the only way to get ahead) and two extra workers join. On a fast server nothing changes (the copy still waits for smooth playback). */
-  let fcWaiting=0,fcStarveGo=0,fcTimeoutsNoPiece=0;
+  let fcWaiting=0,fcStarveGo=0,fcTimeoutsNoPiece=0,fcSeekStuck=false;video.addEventListener('seeked',()=>{fcSeekStuck=false;});   // HIB395: the stuck seek has ended
   /* 3.0.7.22: a progress line every 10 s in the log (FULL_CACHE_PROGRESS): how much is held, where the first missing pieces are, what the workers are doing */
   const progressT=setInterval(()=>{
    try{
@@ -1545,7 +1591,10 @@ async function fullCacheStart(url){
      * just in time) kept every worker waiting and the green part stopped growing (88 % for good). After 8 s of waiting WITHOUT a real stall (picture flowing, not seeking)
      * the worker fetches one piece anyway, so the copy always keeps moving. */
     let waitedMs=0;fcWaiting++;
-    while(!fcAbort&&!video.ended&&(video.seeking||(!slowSrc()&&!video.paused&&(video.readyState<3||pfAheadSeconds()<3)))){   /* 3.1.104: no 'pieceSpeed>0' test: with no piece finished yet the copy used to fight the player for a slow server's bandwidth and nothing was ever finished */
+    while(!fcAbort&&!video.ended&&!(fcSeekStuck&&video.seeking)&&(video.seeking||(!slowSrc()&&!video.paused&&(video.readyState<3||pfAheadSeconds()<3)))){   /* 3.1.104: no 'pieceSpeed>0' test: with no piece finished yet the copy used to fight the player for a slow server's bandwidth and nothing was ever finished */
+     /* HIB395_COPY_GOES_ON_STUCK_SEEK: a seek that has not finished after 8 s is stuck (hentaisea resume at 54 s: a file with one jump point needs the repaired index,
+      * which needs the copy's first piece - and the copy waited for the seek = nothing for good). The copy then fetches anyway. */
+     if(waitedMs>=4000&&video.seeking){fcSeekStuck=true;if(++fcStarveGo%10===1)trace('FULL_CACHE_SEEK_STUCK_GO',{done,n,pos:Math.round(video.currentTime),rs:video.readyState,count:fcStarveGo});break;}
      if(waitedMs>=8000&&!video.seeking&&video.readyState>=3){if(++fcStarveGo%10===1)trace('FULL_CACHE_STARVED_GO',{done,n,ahead:Math.round(pfAheadSeconds()*10)/10,count:fcStarveGo});break;}
      await new Promise(res=>setTimeout(res,500));waitedMs+=500;}
     fcWaiting--;
@@ -1590,7 +1639,7 @@ async function fullCacheStart(url){
    * zero-filled and never read). Near the end of the held stretch it rebuilds the copy if more is held, otherwise it goes back to the original address at the same
    * position. Needs the file's index (moov) at the start. Any error in the copy sends it straight back to the original address. */
   const dur0=video.duration||0,bps=dur0>0?total/dur0:0;
-  let mode='native',sparseUrl=null,sparseLast=-1,sparseEndT=0,swapping=false;
+  let mode='native',sparseUrl=null,sparseLast=-1,sparseEndT=0,swapping=false,sparseOff=false;
   
   const coveredLast=(t,secs)=>{
    /* 3.1: a partial local copy is now used for EVERY file whose index (moov) sits in front, not only the repaired ones: while the stream itself stalls (a server that
@@ -1605,11 +1654,12 @@ async function fullCacheStart(url){
    if(!parts[0]||(moovTail&&(b+1)*CH>moovTail.off))return -1;for(let k=Math.max(1,a);k<=b;k++)if(!parts[k])return -1;return b;};
   const toNative=(pos,why)=>{if(mode==='native')return;trace('FULL_CACHE_TO_NATIVE',{why,pos});mode='native';fcSparse=false;swapping=true;const old=sparseUrl;sparseUrl=null;try{video.addEventListener('loadedmetadata',()=>{try{video.currentTime=pos;}catch(_){}swapping=false;void playSafely();if(old)setTimeout(()=>{try{URL.revokeObjectURL(old);}catch(_){}},3000);},{once:true});video.src=fcLiveUrl||url;}catch(_){swapping=false;}};
   const swapSparse=(t,last,why)=>{
-   if(swapping||fcActive||fcAbort)return;swapping=true;
+   if(swapping||fcActive||fcAbort||sparseOff)return;swapping=true;
+   const expectDur=video.duration>0&&Number.isFinite(video.duration)?video.duration:dur0;   // HIB395_SPARSE_DURATION_AT_SWAP: dur0 was 0 when the copy began before the length was known
    const local=URL.createObjectURL(buildBlob(last));const old=sparseUrl;sparseUrl=local;sparseLast=last;mode='sparse';fcSparse=true;
    sparseEndT=Math.max(0,timeAtByte((last+1)*CH-1)-10);
    video.addEventListener('loadedmetadata',()=>{
-    if(!(Math.abs((video.duration||0)-dur0)<=2)){trace('FULL_CACHE_DURATION_MISMATCH',{dur0,newDur:video.duration});swapping=false;mode='sparse';toNative(t,'duration');return;}
+    if(expectDur>0&&!(Math.abs((video.duration||0)-expectDur)<=2)){sparseOff=true;trace('FULL_CACHE_DURATION_MISMATCH',{dur0:expectDur,newDur:video.duration,sparseOff:true});swapping=false;mode='sparse';toNative(t,'duration');return;}   // HIB395: a real mismatch turns the partial copy off for this video (it looped 4x a second)
     try{video.currentTime=t;}catch(_){}swapping=false;void playSafely();trace('FULL_CACHE_PARTIAL',{why,t,last,endT:sparseEndT});status0('FULL_CACHE_READY','Jump served from the local copy');setTimeout(()=>{if(/^Jump served/.test(message.textContent))status0('PLAYING');},3000);
     if(old)setTimeout(()=>{try{URL.revokeObjectURL(old);}catch(_){}},3000);
    },{once:true});
@@ -1622,6 +1672,9 @@ async function fullCacheStart(url){
   setInterval(()=>{if(swapping||fcActive||fcAbort||video.ended)return;const t=video.currentTime;
    if(mode==='sparse'&&t>sparseEndT-6){const last=coveredLast(t,45);if(last>sparseLast+2)swapSparse(t,last,'extend');else if(t>sparseEndT)toNative(t,'edge');}
    else if(mode==='native'&&video.paused&&gateTimer&&t<1){const last=coveredLast(0,25);if(last>=0){clearGate();swapSparse(0,last,'cached-start');}}
+   /* HIB395_CACHED_RESUME: the same for a RESUMED start (t > 0): the browser's own jump to the saved spot can stay stuck (hentaisea 54 s: one jump point in the file), the start
+    * gate waits for it for good and the video never starts. Once the local copy holds the spot, the player plays from it (and starts by itself, as at 0 s). */
+   else if(mode==='native'&&video.paused&&gateTimer&&t>=1&&(video.seeking||video.readyState<3)){const last=coveredLast(t,25);if(last>=0){clearGate();swapSparse(t,last,'cached-resume');}}
    else if(mode==='native'&&!video.paused&&video.readyState<3&&video.currentTime>0){const last=coveredLast(t,30);if(last>=0)swapSparse(t,last,'stall');}},1000);
   video.addEventListener('error',()=>{if(mode==='sparse'&&!swapping)toNative(video.currentTime||0,'error');});
   prepFix();
@@ -1629,13 +1682,14 @@ async function fullCacheStart(url){
   if(failed||fcAbort||rc355FallbackActive||done!==n){trace('FULL_CACHE_GIVEUP',{done,n,failed});setSeekLock(false);return;}
   const blob=buildBlob(n-1);fcBlob=blob;parts.length=0;
   const local=URL.createObjectURL(blob);
-  const oldDur=video.duration,pos=video.currentTime,wasPlaying=!video.paused;
+  const oldDur=video.duration,pos=video.currentTime,wasPlaying=!video.paused||!!gateTimer;   // HIB395: a start still waiting behind the gate (a stuck resume) also starts on the full copy
+  if(gateTimer)clearGate();
   const back=()=>{ // the copy does not look like the stream: go back to the original address
    try{URL.revokeObjectURL(local);}catch(_){}fcActive=false;setSeekLock(false);try{video.src=url;video.addEventListener('loadedmetadata',()=>{try{video.currentTime=pos;}catch(_){}if(wasPlaying)void playSafely();},{once:true});}catch(_){}
   };
   fcUrl=local;mode='full';fcSparse=false;try{if(sparseUrl)setTimeout(()=>{try{URL.revokeObjectURL(sparseUrl);}catch(_){}},4000);}catch(_){}
   video.addEventListener('loadedmetadata',()=>{
-   if(!(Math.abs((video.duration||0)-(oldDur||0))<=2)){trace('FULL_CACHE_DURATION_MISMATCH',{oldDur,newDur:video.duration});back();return;}
+   if(oldDur>0&&Number.isFinite(oldDur)&&!(Math.abs((video.duration||0)-oldDur)<=2)){trace('FULL_CACHE_DURATION_MISMATCH',{oldDur,newDur:video.duration});back();return;}
    fcActive=true;setSeekLock(false);try{video.currentTime=pos;}catch(_){}
    if(wasPlaying)void playSafely();
    status0('FULL_CACHE_READY','Fully cached - seeking is instant');trace('FULL_CACHE_SWITCHED',{pos,total});
@@ -1723,7 +1777,7 @@ let rvTries=0,rvLast=-1,rvSince=0,rvBusy=false,rvProbed=false;
  * player; the only problem was cosmetic - the alarming "Media could not be decoded or fetched" flashed during that
  * normal, expected settling instead of the recovery being allowed to finish quietly. A few retries' grace, not a
  * site exception: any direct-file player doing an automatic quality switch gets the same quiet window. */
-let hibAutoQualitySettling=false,hibAutoQualitySettleTries=0;
+let hibAutoQualitySettling=false,hibAutoQualitySettleTries=0;let hibAutoQualityFallback=null;   // HIB395_AUTO_QUALITY_FALLBACK: the address that played before the automatic switch to a higher quality; used if the higher file fails
 // true while the direct-file recovery (reload / fresh address) applies to the current source
 function rvAlive(){return !!(lastSource&&lastSource.url)&&engine==='html5'&&started;}
 // reloads the same address at the same position after a stall / error (max 3 tries); the 2nd failure asks for a fresh address
@@ -1867,7 +1921,7 @@ send('ready');
 const HIB_Q_GLOBAL='hibTestVideoQualityPreference';
 const HIB_Q_SITES='hibVideoQualityBySite';
 const HIB_Q_ALLOWED=new Set(['highest','auto','2160','1440','1080','720','480','360','240']);
-let hibQualityHost='',hibQualityPref='highest';
+let hibQualityHost='',hibQualityPref='highest',hibQualityGlobal='highest',hibQualitySite='';
 function hibQualityHostFor(url){try{return new URL(url).hostname.toLowerCase().replace(/^www\./,'');}catch(_){return '';}}
 function hibQualityCanonical(height){const n=Math.round(Number(height));return Number.isInteger(n)&&n>=144&&n<=4320?String(n):'highest';}
 function hibQualityChoose(entries,preference){
@@ -1881,21 +1935,27 @@ function hibQualityChoose(entries,preference){
 async function hibQualityLoad(dest){
  hibQualityHost=hibQualityHostFor(dest);
  try{
+  /* HIB395_AUTO_OR_SITE_PICK: the menu opens on "Auto" = the closest resolution to the global
+   * Preferred quality. Only a resolution the user picks by hand in the menu is saved for the
+   * site; picking "Auto" removes it again. Automatic choices are never saved. */
   const saved=await browser.storage.local.get([HIB_Q_GLOBAL,HIB_Q_SITES]);
-  const bySite=saved[HIB_Q_SITES]||{};
-  const requested=Object.prototype.hasOwnProperty.call(bySite,hibQualityHost)?bySite[hibQualityHost]:saved[HIB_Q_GLOBAL];
-  hibQualityPref=HIB_Q_ALLOWED.has(requested)?requested:'highest';
- }catch(_){hibQualityPref='highest';}
- trace('SITE_QUALITY_LOADED',{host:hibQualityHost,quality:hibQualityPref});
+  const g=saved[HIB_Q_GLOBAL];hibQualityGlobal=HIB_Q_ALLOWED.has(g)?g:'highest';
+  const s=(saved[HIB_Q_SITES]||{})[hibQualityHost];hibQualitySite=HIB_Q_ALLOWED.has(s)&&s!=='auto'?s:'';
+  hibQualityPref=hibQualitySite||hibQualityGlobal;
+ }catch(_){hibQualityPref=hibQualityGlobal='highest';hibQualitySite='';}
+ trace('SITE_QUALITY_LOADED',{host:hibQualityHost,quality:hibQualityPref,from:hibQualitySite?'site pick':'auto (global)',global:hibQualityGlobal});
 }
 function hibQualitySave(choice){
  if(!HIB_Q_ALLOWED.has(choice)||!hibQualityHost)return;
- hibQualityPref=choice;
+ const reset=choice==='auto';
+ hibQualitySite=reset?'':choice;
+ hibQualityPref=hibQualitySite||hibQualityGlobal;
  browser.storage.local.get(HIB_Q_SITES).then(v=>{
-  const sites=v[HIB_Q_SITES]&&typeof v[HIB_Q_SITES]==='object'?v[HIB_Q_SITES]:{};
-  return browser.storage.local.set({[HIB_Q_SITES]:{...sites,[hibQualityHost]:choice}});
+  const sites={...(v[HIB_Q_SITES]&&typeof v[HIB_Q_SITES]==='object'?v[HIB_Q_SITES]:{})};
+  if(reset)delete sites[hibQualityHost];else sites[hibQualityHost]=choice;
+  return browser.storage.local.set({[HIB_Q_SITES]:sites});
  }).catch(e=>trace('SITE_QUALITY_SAVE_FAILED',{error:String(e)}));
- trace('SITE_QUALITY_SAVED',{host:hibQualityHost,quality:choice});
+ trace(reset?'SITE_QUALITY_RESET_TO_AUTO':'SITE_QUALITY_SAVED',{host:hibQualityHost,quality:hibQualityPref});
 }
 function hibApplyHlsQuality(){
  if(!hls||!hls.levels?.length)return;
@@ -1940,15 +2000,20 @@ async function hibLoadVariants(){
    hibSwitchSource(preferred.v.url,preferred.v.label||preferred.h+'p',{auto:true});
   }
   const sel=document.createElement('select');sel.id='hibRes';sel.title='Resolution';sel.setAttribute('aria-label','Resolution');
-  sel.style.cssText='background:#202026;color:#fff;border:1px solid #555;border-radius:4px;font:12px system-ui,sans-serif;padding:2px 3px;max-width:78px;';
+  sel.style.cssText='background:#202026;color:#fff;border:1px solid #555;border-radius:4px;font:12px system-ui,sans-serif;padding:2px 3px;max-width:104px;';
   const curKey=hibPathKey(lastSource.url);let matched=false;
-  for(const v of list){const o=document.createElement('option');o.value=v.url;o.textContent=v.label||(v.res?v.res+'p':'?');if(hibPathKey(v.url)===curKey){o.selected=true;matched=true;}sel.appendChild(o);}
-  if(!matched){const o=document.createElement('option');o.value='';o.textContent='current';o.selected=true;sel.insertBefore(o,sel.firstChild);}
-  sel.addEventListener('change',()=>{const u=sel.value;if(u){const match=String(sel.options[sel.selectedIndex].textContent).match(/(\d{3,4})\s*p/i);if(match)hibQualitySave(hibQualityCanonical(match[1]));hibSwitchSource(u,sel.options[sel.selectedIndex].textContent);}try{sel.blur();window.focus();}catch(_){}});
+  const autoOpt=document.createElement('option');autoOpt.value='__auto';autoOpt.textContent='Auto';autoOpt.dataset.hibAuto='1';autoOpt.title='Closest to Preferred quality';sel.appendChild(autoOpt);   // HIB395_AUTO_OR_SITE_PICK
+  for(const v of list){const o=document.createElement('option');o.value=v.url;o.textContent=v.label||(v.res?v.res+'p':'?');if(hibQualitySite&&hibPathKey(v.url)===curKey){o.selected=true;matched=true;}sel.appendChild(o);}
+  if(!hibQualitySite)autoOpt.selected=true;
+  else if(!matched){const o=document.createElement('option');o.value='';o.textContent='current';o.selected=true;sel.insertBefore(o,autoOpt.nextSibling);}
+  sel.addEventListener('change',()=>{const u=sel.value;
+   if(u==='__auto'){hibQualitySave('auto');const best=hibQualityChoose(offered.filter(x=>x.h>0).map(x=>({h:x.h,v:x.v})),hibQualityPref);if(best&&hibPathKey(best.v.url)!==hibPathKey(lastSource.url))hibSwitchSource(best.v.url,best.v.label||best.h+'p');}
+   else if(u){const match=String(sel.options[sel.selectedIndex].textContent).match(/(\d{3,4})\s*p/i);if(match)hibQualitySave(hibQualityCanonical(match[1]));hibSwitchSource(u,sel.options[sel.selectedIndex].textContent);}
+   try{sel.blur();window.focus();}catch(_){}});
   sel.addEventListener('keydown',e=>{if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' ','Spacebar'].includes(e.key)){e.preventDefault();e.stopPropagation();playbackKey(e.key);}});   // mouse only: the arrow keys keep meaning volume / jump, they never change the resolution
   const ctl=$('controls'),before=$('captionSmaller');ctl.insertBefore(sel,before||$('fullscreen'));
  }catch(e){trace('VARIANTS_FAILED',{error:String(e)});}
- finally{hibFullCacheHoldUntil=0;}   // 3.1.393: the probe settled (found variants, switched, or gave up) - full-cache no longer needs to wait
+ finally{hibFullCacheHoldUntil=0;if(engine!=='hls')hibQualityHoldUntil=0;}   // HIB395_HOLD_FOR_FILE_QUALITY: list read (switched or not) - the start gate may open   // 3.1.393: the probe settled (found variants, switched, or gave up) - full-cache no longer needs to wait
 }
 /* 3.0.7: DASH adaptive levels share the same saved site preference as HLS. */
 function hibLoadDashLevels(){
@@ -1965,16 +2030,16 @@ function hibLoadDashLevels(){
   apply(hibQualityPref);
   if(items.filter(x=>x.h>0).length<2||$('hibDashLevel'))return;
   const sel=document.createElement('select');sel.id='hibDashLevel';sel.title='Quality';sel.setAttribute('aria-label','Quality');
-  sel.style.cssText='background:#202026;color:#fff;border:1px solid #555;border-radius:4px;font:12px system-ui,sans-serif;padding:2px 3px;max-width:78px;';
-  const auto=document.createElement('option');auto.value='auto';auto.textContent='Auto';sel.appendChild(auto);
+  sel.style.cssText='background:#202026;color:#fff;border:1px solid #555;border-radius:4px;font:12px system-ui,sans-serif;padding:2px 3px;max-width:104px;';
+  const auto=document.createElement('option');auto.value='auto';auto.textContent='Auto';auto.dataset.hibAuto='1';auto.title='Closest to Preferred quality';sel.appendChild(auto);
   const shown=new Set();
   for(const x of items.slice().sort((a,b)=>b.h-a.h||b.b-a.b)){
    if(!x.h||shown.has(x.h))continue;shown.add(x.h);
    const opt=document.createElement('option');opt.value=String(x.h);opt.textContent=x.h+'p';sel.appendChild(opt);
   }
-  const selected=hibQualityPref==='auto'?null:preferred;
+  const selected=hibQualitySite?preferred:null;   // HIB395_AUTO_OR_SITE_PICK
   sel.value=selected?String(selected.h):'auto';
-  sel.addEventListener('change',()=>{const choice=sel.value==='auto'?'auto':hibQualityCanonical(sel.value);apply(choice);hibQualitySave(choice);try{sel.blur();window.focus();}catch(_){}});
+  sel.addEventListener('change',()=>{const choice=sel.value==='auto'?'auto':hibQualityCanonical(sel.value);hibQualitySave(choice);apply(hibQualityPref);try{sel.blur();window.focus();}catch(_){}});
   sel.addEventListener('keydown',e=>{if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' ','Spacebar'].includes(e.key)){e.preventDefault();e.stopPropagation();playbackKey(e.key);}});
   const ctl=$('controls'),before=$('captionSmaller');ctl.insertBefore(sel,before||$('fullscreen'));
   trace('DASH_QUALITY_READY',{requested:hibQualityPref,selected:sel.value,available:items.map(x=>x.h)});
@@ -2025,16 +2090,20 @@ async function hib3158LoadPageChoices(att){
    }
   }
   const sel=document.createElement('select');sel.id='hibLevel';sel.dataset.hibPage='1';sel.title='Resolution';sel.setAttribute('aria-label','Resolution');
-  sel.style.cssText='background:#202026;color:#fff;border:1px solid #555;border-radius:4px;font:12px system-ui,sans-serif;padding:2px 3px;max-width:78px;';
+  sel.style.cssText='background:#202026;color:#fff;border:1px solid #555;border-radius:4px;font:12px system-ui,sans-serif;padding:2px 3px;max-width:104px;';
   /* 3.1.159: the playing resolution (from the playing address, else the picture height) picks which real option starts selected. A vague "Current" placeholder used to be
    * inserted whenever none of the probed heights matched exactly (routinely true right after the auto-switch above, since the new picture has not decoded a frame yet) -
    * it told the user nothing and never became a real label later. Dropped: when there is no exact match, the closest real resolution in the list is selected instead, so
    * the box always reads one of the actual numbers it offers. */
+  const autoOpt=document.createElement('option');autoOpt.value='__auto';autoOpt.textContent='Auto';autoOpt.dataset.hibAuto='1';autoOpt.title='Closest to Preferred quality';sel.appendChild(autoOpt);   // HIB395_AUTO_OR_SITE_PICK
   for(const [h,u] of items){const o=document.createElement('option');o.value=u;o.textContent=h+'p';sel.appendChild(o);}
   const curRes=autoSwitchedTo?autoSwitchedTo.h:Number(/(?:^|[/_-])(\d{3,4})[pP]?_/.exec(String(lastSource.url))?.[1]||0)||[...by.keys()].filter(h=>h<=(video.videoHeight||0)*1.06).sort((x,y)=>y-x)[0]||0;
   const nearest=by.has(curRes)?curRes:[...by.keys()].reduce((best,h)=>Math.abs(h-curRes)<Math.abs(best-curRes)?h:best);
-  sel.value=by.get(nearest);
-  sel.addEventListener('change',()=>{const u=sel.value;if(!u)return;const it=items.find(x=>x[1]===u);if(u!==lastSource?.url){replaceSource(u);if(it)hibVerifySwitch(it[0],u,true);}else if(it)hibQualitySave(hibQualityCanonical(it[0]));try{sel.blur();window.focus();}catch(_){}});
+  sel.value=hibQualitySite?by.get(nearest):'__auto';
+  sel.addEventListener('change',()=>{const u=sel.value;if(!u)return;
+   if(u==='__auto'){hibQualitySave('auto');const best=hibQualityChoose(items.map(([h,u2])=>({h,u:u2})),hibQualityPref);if(best&&best.u!==lastSource?.url){replaceSource(best.u);hibVerifySwitch(best.h,best.u,false);}}
+   else{const it=items.find(x=>x[1]===u);if(it)hibQualitySave(hibQualityCanonical(it[0]));if(u!==lastSource?.url){replaceSource(u);if(it)hibVerifySwitch(it[0],u,false);}}
+   try{sel.blur();window.focus();}catch(_){}});
   sel.addEventListener('keydown',e=>{if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' ','Spacebar'].includes(e.key)){e.preventDefault();e.stopPropagation();playbackKey(e.key);}});
   const controls=$('controls');if(!controls)return;
   controls.insertBefore(sel,$('captionSmaller')||$('fullscreen'));
@@ -2051,18 +2120,18 @@ try{browser.runtime.onMessage.addListener(m=>{if(m&&m.type==='hib-3105-page-qual
    if(engine!=='hls'||!hls||!hls.levels||hls.levels.length<2||$('hibLevel')||$('hibRes'))return;
    clearInterval(tm);
    const sel=document.createElement('select');sel.id='hibLevel';sel.title='Quality';sel.setAttribute('aria-label','Quality');
-   sel.style.cssText='background:#202026;color:#fff;border:1px solid #555;border-radius:4px;font:12px system-ui,sans-serif;padding:2px 3px;max-width:78px;';
+   sel.style.cssText='background:#202026;color:#fff;border:1px solid #555;border-radius:4px;font:12px system-ui,sans-serif;padding:2px 3px;max-width:104px;';
    const heights=[];
    hls.levels.forEach((l,i)=>{if(l&&l.height)heights.push({i,h:Number(l.height),b:Number(l.bitrate||0)});});
    heights.sort((x,y)=>y.h-x.h||y.b-x.b);
-   const auto=document.createElement('option');auto.value='-1';auto.textContent='Auto';sel.appendChild(auto);
+   const auto=document.createElement('option');auto.value='-1';auto.textContent='Auto';auto.dataset.hibAuto='1';auto.title='Closest to Preferred quality';sel.appendChild(auto);
    const seen=new Set();
    for(const x of heights){if(seen.has(x.h))continue;seen.add(x.h);const o=document.createElement('option');o.value=String(x.i);o.textContent=x.h+'p';sel.appendChild(o);}
    if(sel.options.length<3)return;
    hibApplyHlsQuality();
-   sel.value=hibQualityPref==='auto'?'-1':String(hls.currentLevel);
+   sel.value=hibQualitySite?String(hls.currentLevel):'-1';   // HIB395_AUTO_OR_SITE_PICK
    if(![...sel.options].some(o=>o.value===sel.value))sel.value='-1';
-   sel.addEventListener('change',()=>{try{hls.currentLevel=Number(sel.value);hibQualitySave(sel.value==='-1'?'auto':hibQualityCanonical(hls.levels[Number(sel.value)]?.height));trace('LEVEL_CHOSEN',{value:sel.value,text:sel.options[sel.selectedIndex].textContent});sel.blur();window.focus();}catch(e){trace('LEVEL_FAILED',{error:String(e)});}});
+   sel.addEventListener('change',()=>{try{if(sel.value==='-1'){hibQualitySave('auto');hibApplyHlsQuality();}else{hls.currentLevel=Number(sel.value);hibQualitySave(hibQualityCanonical(hls.levels[Number(sel.value)]?.height));}trace('LEVEL_CHOSEN',{value:sel.value,text:sel.options[sel.selectedIndex].textContent});sel.blur();window.focus();}catch(e){trace('LEVEL_FAILED',{error:String(e)});}});
    sel.addEventListener('keydown',e=>{if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' ','Spacebar'].includes(e.key)){e.preventDefault();e.stopPropagation();playbackKey(e.key);}});
    const ctl=$('controls'),before=$('captionSmaller');ctl.insertBefore(sel,before||$('fullscreen'));
    trace('LEVELS',{count:hls.levels.length,heights:heights.map(x=>x.h)});
@@ -2097,7 +2166,9 @@ function hibSwitchSource(u,label,opts){
    * at the very start is different: nothing has played yet, so the new address is simply the video's real source and it keeps its local copy. Without it a server that is slow
    * per connection (rule34video) stalled every few seconds and the picture was reconnected again and again. */
   if(!(opts&&opts.auto))fcStarted=true;
-  if(opts&&opts.auto){hibAutoQualitySettling=true;hibAutoQualitySettleTries=0;setTimeout(()=>{hibAutoQualitySettling=false;},15000);}
+  if(opts&&opts.auto){hibAutoQualitySettling=true;hibAutoQualitySettleTries=0;setTimeout(()=>{hibAutoQualitySettling=false;},15000);
+   if(lastSource&&lastSource.url){hibAutoQualityFallback={url:lastSource.url,label:'original'};video.addEventListener('playing',()=>{setTimeout(()=>{if(!video.error)hibAutoQualityFallback=null;},3000);},{once:true});}}   // HIB395_AUTO_QUALITY_FALLBACK
+  else if(!(opts&&opts.fallback))hibAutoQualityFallback=null;
   resumeUrl=u;resumeDone=true;
   video.addEventListener('loadedmetadata',()=>{try{video.currentTime=t;}catch(_){}if(!wasPaused)void playSafely();message.textContent='';hibAutoQualitySettling=false;},{once:true});
   message.textContent='Switching to '+label+'...';
@@ -2118,7 +2189,7 @@ function hibOfferToUmd(variants){
   browser.runtime.sendMessage({type:'hib-umd-offer',items,title:String(hibPlayerTitle||'').replace(/^[^\u2022]*\u2022\s*/,''),referrer:hibPageDest||''}).catch(()=>{});
  }catch(_){}
 }
-window.addEventListener('message',e=>{const d=e.data;if(e.source!==parent||!d||d.bridge!==BRIDGE||d.type!=='open')return;if(d.title)hibPlayerTitle=String(d.title);if(d.site)hibPlayerSite=String(d.site);if(!d.destination)return;hibPageDest=String(d.destination);hibSourceFrame=typeof d.sourceFrame==='string'?d.sourceFrame:'';hibFullCacheHoldUntil=Date.now()+16000;setTimeout(()=>{hibOfferToUmd([]);hibLoadVariants();hibLoadLevels();hibSubRetry();},1500);});
+window.addEventListener('message',e=>{const d=e.data;if(e.source!==parent||!d||d.bridge!==BRIDGE||d.type!=='open')return;if(d.title)hibPlayerTitle=String(d.title);if(d.site)hibPlayerSite=String(d.site);if(!d.destination)return;hibPageDest=String(d.destination);hibSourceFrame=typeof d.sourceFrame==='string'?d.sourceFrame:'';hibFullCacheHoldUntil=Date.now()+16000;if(engine!=='hls'&&!/[.](?:mp4|m4v|mkv|webm|mov|m3u8|mpd|ts)(?:[?#]|$)/i.test(hibPageDest))hibQualityHoldUntil=Math.max(hibQualityHoldUntil,Date.now()+14000);   /* HIB395_HOLD_FOR_FILE_QUALITY: a plain file from a page stays in "buffering" until the page's quality list is read (and the better file switched to), so the first quality never shows and then jumps; capped */setTimeout(()=>{hibOfferToUmd([]);hibLoadVariants();hibLoadLevels();hibSubRetry();},1500);});
 /* 3.0.1: the optional Download button (3.1 feature, hib_download.js) is placed INSIDE the player scope: it needs lastSource / engine / status of the player. */
 /* 3.1  OPTIONAL DOWNLOAD BUTTON (off by default; Tools > Beta features > "Download button in the player").
  * Saves what the player is playing WITHOUT joining the parts: the video, a separate sound stream when the stream has one, and every subtitle
@@ -2248,6 +2319,31 @@ window.addEventListener('message',e=>{const d=e.data;if(e.source!==parent||!d||d
  }
  function fileBase(url){try{const n=decodeURIComponent(new URL(url).pathname.split('/').filter(Boolean).pop()||'');return clean(n.replace(/\.[a-z0-9]{2,5}$/i,''));}catch(_){return '';}}
 
+ /* HIB395_ASK_NAME: some sites give the player no title at all (Sankaku: the only text was the video's length "13:08" -> "13 08 [sankakucomplex].mkv").
+  * A name with no real word in it (only numbers / a time, a hex file hash, "video") is not a name: a small box asks for one before the download starts.
+  * The site tag is kept. Escape / Cancel stops the download; an empty box keeps the found name. */
+ function weakName(n,suffix){
+  let b=String(n||'');if(suffix&&b.endsWith(suffix))b=b.slice(0,-suffix.length);b=b.trim();
+  return !b||!/[a-z]{3,}/i.test(b.replace(/\b[0-9a-f]{12,}\b/gi,''))||/^(?:video|videoplayback|index|master|playlist|file|download)$/i.test(b);
+ }
+ function askName(found){
+  return new Promise(done=>{
+   const old=document.getElementById('hibDlName');if(old)old.remove();
+   const box=document.createElement('div');box.id='hibDlName';box.setAttribute('role','dialog');box.setAttribute('aria-label','Name for the download');
+   box.style.cssText='position:fixed;right:16px;bottom:70px;z-index:2147483647;background:rgba(18,20,26,.97);color:#fff;border:1px solid rgba(255,255,255,.25);border-radius:8px;padding:12px 14px;font:14px system-ui,sans-serif;width:min(440px,80vw);box-shadow:0 6px 28px rgba(0,0,0,.65)';
+   const h=document.createElement('div');h.textContent='No name found for this video - name the file';h.style.cssText='font-weight:600;margin-bottom:8px';box.appendChild(h);
+   const inp=document.createElement('input');inp.type='text';inp.placeholder=found||'name';inp.style.cssText='width:100%;box-sizing:border-box;font:inherit;padding:5px 8px;border-radius:5px;border:1px solid rgba(255,255,255,.35);background:#0e1015;color:#fff';box.appendChild(inp);
+   const bar=document.createElement('div');bar.style.cssText='display:flex;gap:8px;justify-content:flex-end;margin-top:10px';
+   const mk=(txt,fn,main)=>{const b=document.createElement('button');b.type='button';b.textContent=txt;b.style.cssText='font:inherit;padding:4px 12px;border-radius:5px;cursor:pointer;border:1px solid rgba(255,255,255,.35);'+(main?'background:#2f7de1;color:#fff;border-color:#2f7de1':'background:transparent;color:#fff');b.addEventListener('click',fn);bar.appendChild(b);return b;};
+   const finish=v=>{box.remove();done(v);};
+   mk('Cancel',()=>finish(null));
+   const go=mk('Download',()=>finish(inp.value.trim()),true);
+   box.appendChild(bar);
+   box.addEventListener('keydown',e=>{e.stopPropagation();if(e.key==='Escape')finish(null);if(e.key==='Enter')go.click();});
+   box.addEventListener('keyup',e=>e.stopPropagation());box.addEventListener('keypress',e=>e.stopPropagation());
+   document.body.appendChild(box);inp.focus();
+  });
+ }
  async function save(blob,name){
   const u=URL.createObjectURL(blob);
   try{
@@ -2459,7 +2555,11 @@ window.addEventListener('message',e=>{const d=e.data;if(e.source!==parent||!d||d
    const eng=window.hibCompanionOrig?'html5':engine;   // while the companion converts the video, Download saves the original file
    if(!src)throw Error('Nothing is playing yet');
    if(eng==='dash')throw Error('Download is not available for DASH streams yet');
-   const base=dlFileName(await pageTitle(),hibPageDest)||fileBase(src)||'video';
+   let base=dlFileName(await pageTitle(),hibPageDest)||fileBase(src)||'video';
+   { const site=hibPlayerSite||(/^\s*([a-z0-9.-]+\.[a-z]{2,})\s*[•·|]/i.exec(hibPlayerTitle)||[])[1]||'';
+     const tag=(site&&siteTag('https://'+site.replace(/^[a-z]+:\/\//i,'').split('/')[0]))||siteTag(hibPageDest),suffix=tag?' ['+tag+']':'';
+     if(weakName(base,suffix)){pieShow(false);const typed=await askName(base);if(typed===null){say('Download cancelled');return;}
+      if(typed){const t=clean(typed);base=clean(t.includes('['+tag+']')||!suffix?t:t+suffix);}} }   // HIB395_ASK_NAME
    const saved=[],notes=[];notes.push('engine '+eng);
    pieShow(false);
    const picked=await pickSubs(subCandidates());
@@ -2538,6 +2638,14 @@ window.addEventListener('message',e=>{if(e.source===parent&&e.data&&e.data.bridg
    if(listed&&!window.__hibResWasListed){window.__hibBarPinnedUntil=Date.now()+7000;try{window.dispatchEvent(new Event('hib-bar-pin'));}catch(_){}}   /* 3.1.123 (from 3.1.66): show the bar for 7 s so a new list is seen without moving the mouse */
    window.__hibResWasListed=listed;
    const r=hibResText();
+   /* HIB395_AUTO_GLOW: in Auto the list shows the resolution being played with a glow; a
+    * resolution the user locked for the site shows plainly (no glow). */
+   /* user rule: Auto = no glow (most sites); a locked resolution glows red so it is noticed and can be reset to Auto */
+   const glowOn=!hibQualitySite,glow=e=>{e.style.boxShadow=glowOn?'':'0 0 6px 2px rgba(255,60,60,.85)';e.style.borderColor=glowOn?'#555':'#f55';e.title=glowOn?'Auto: closest to Preferred quality ('+hibQualityGlobal+')':(()=>{const L=/^\d+$/.test(hibQualitySite)?hibQualitySite+'p':hibQualitySite;return 'Locked to '+L+(r&&/^\d+$/.test(hibQualitySite)&&parseInt(r.text,10)!==Number(hibQualitySite)?', playing '+r.text+' (this video has no '+L+')':'')+' - pick Auto to unlock';})();};
+   for(const s of document.querySelectorAll('#hibRes,#hibLevel,#hibDashLevel')){
+    glow(s);
+    if(glowOn&&r){const want=parseInt(r.text,10);let best=null,bd=1e9;for(const o of s.options){if(o.dataset.hibAuto||!o.value)continue;const n=Number(String(o.textContent).match(/(\d{3,4})\s*p/i)?.[1]||0);if(n&&Math.abs(n-want)<bd){bd=Math.abs(n-want);best=o;}}if(best&&s.value!==best.value)s.value=best.value;}
+   }
    if(listed||!r){if(el)el.style.display='none';return;}
    if(!el){
     el=document.createElement('span');el.id='hibResNow';
@@ -2546,7 +2654,7 @@ window.addEventListener('message',e=>{if(e.source===parent&&e.data&&e.data.bridg
    }
    el.style.display='';
    if(el.textContent!==r.text)el.textContent=r.text;
-   el.title='Resolution being played: '+r.title;
+   glow(el);el.title=(glowOn?'Auto, only resolution found: ':'Only resolution found: ')+r.title;
   }catch(_){}
  };
  for(const ev of ['loadedmetadata','loadeddata','resize','playing'])video.addEventListener(ev,hibResSync);

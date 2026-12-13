@@ -982,6 +982,8 @@
     */
    s.viewerRightClick=e=>{
     if(state!==s||!gallery)return;
+    /* HIB395_RIGHT_DOWN_ACTS: this right-click was already handled on its button-down (below); its contextmenu only must not reach the page */
+    if(performance.now()-(s.rcActedAt||-1e9)<1500){e.preventDefault();e.stopImmediatePropagation();return;}
     const path=typeof e.composedPath==="function"?e.composedPath():[];
     const inside=path.includes(host);
     const fullActive=s.fullscreen||document.fullscreenElement===host;
@@ -1014,7 +1016,21 @@
      s.lastFullscreenRightDown=performance.now();
      if(e.type==="pointerdown")hib226ResetImage();
      e.preventDefault();e.stopImmediatePropagation();
-    }else if(path.includes(host))e.stopImmediatePropagation();
+    }else if(e.type==="pointerdown"&&(path.includes(host)||s.wheelFocus==="frame")){
+     /* HIB395_RIGHT_DOWN_ACTS: reset / close on the right button's DOWN, not on contextmenu. Imagus Reborn listens to mousedown + contextmenu on the
+      * window before HIB: while it still holds a page picture with a larger alternative (a sieve match, e.g. the card the viewer was opened from) its
+      * right-click loads that alternative and stops the contextmenu, so the viewer never got it ("right-click to close does nothing"). Cancelling the
+      * pointerdown also cancels the mousedown / mouseup that follow, so Imagus does not start that load (nothing pops up after closing). */
+     e.preventDefault();e.stopImmediatePropagation();
+     s.rcActedAt=performance.now();
+     if(s.wheelFocus==="image")hib226ResetImage();
+     else{
+      const swallow=ev=>{if(ev.button===2){ev.preventDefault();ev.stopImmediatePropagation();}window.removeEventListener("contextmenu",swallow,true);};
+      window.addEventListener("contextmenu",swallow,true);
+      setTimeout(()=>window.removeEventListener("contextmenu",swallow,true),1500);
+      close();
+     }
+    }else if(path.includes(host)||performance.now()-(s.rcActedAt||-1e9)<1500)e.stopImmediatePropagation();
    };
    for(const eventName of ["pointerdown","mousedown","pointerup","mouseup","auxclick"])
     window.addEventListener(eventName,s.viewerRightDown,true);

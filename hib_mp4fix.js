@@ -76,7 +76,9 @@
   const {n,sizes,offs}=info;const win=(opts&&opts.win)||Math.max(24,Math.round((info.fps||24)*5)),gapS=(opts&&opts.gapSeconds)||14;
   const sorted=Array.from(sizes).sort((a,b)=>a-b),median=sorted[n>>1]||1,minSize=Math.max(6*median,4096);
   const cand=[];
-  for(let a=0;a<n;a+=win){let best=-1;for(let i=a;i<Math.min(n,a+win);i++)if(best<0||sizes[i]>sizes[best])best=i;if(best>=0&&sizes[best]>=minSize)cand.push(best);}
+  /* HIB395_SYNC_RANGE: opts.range=[from,to] (sample numbers, 0-based) looks only there - a resume needs the jump points near the saved spot first, not the whole file */
+  const r0=(opts&&opts.range)?Math.max(0,opts.range[0]):0,r1=(opts&&opts.range)?Math.min(n,opts.range[1]):n,inR=i=>i>=r0&&i<r1;
+  for(let a=r0-(r0%win);a<r1;a+=win){let best=-1;for(let i=a;i<Math.min(n,a+win);i++)if(best<0||sizes[i]>sizes[best])best=i;if(best>=0&&sizes[best]>=minSize&&inR(best))cand.push(best);}
   const syncs=new Set([0]);let next=0;const probe=Math.min(512,Math.max(...cand.map(i=>sizes[i]),64));
   const worker=async()=>{while(next<cand.length){const i=cand[next++];try{const b=await readBytes(offs[i],Math.min(sizes[i],probe));if(isRandomAccess(b,info))syncs.add(i);}catch(_){}}};
   await Promise.all([worker(),worker(),worker(),worker(),worker(),worker()]);
@@ -85,7 +87,7 @@
   for(let pass=0;pass<2;pass++){
    const have=Array.from(syncs).sort((x,y)=>x-y);have.push(n);const more=[];
    for(let k=0;k<have.length-1;k++){const a0=have[k],b0=have[k+1];if((b0-a0)/fps<=gapS)continue;
-    const idx=[];for(let i=a0+1;i<b0;i++)if(!tried.has(i)&&sizes[i]>=minSize)idx.push(i);
+    const idx=[];for(let i=Math.max(a0+1,r0);i<Math.min(b0,r1);i++)if(!tried.has(i)&&sizes[i]>=minSize)idx.push(i);
     idx.sort((x,y)=>sizes[y]-sizes[x]);for(const i of idx.slice(0,8)){tried.add(i);more.push(i);}}
    if(!more.length)break;
    cand.push(...more);let nx=0;

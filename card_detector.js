@@ -2184,8 +2184,11 @@ function galleryVideoCard(video){
  setInterval(()=>{if(!enabled||!siteVideoBlock||document.hidden||picker)return;
   for(const video of document.querySelectorAll('video:not([controls])'))if(!video.paused)suppressGalleryVideo(video);
  },500);
- document.addEventListener('pointerover',onMove,true);
- document.addEventListener('pointermove',onMove,true);
+/* HIB395_POPUP_PAUSES_HOVER: no hover action while HIB's toolbar panel is open over this tab (10 min safety limit) */
+if(!window.__hibPopupListen){window.__hibPopupListen=true;window.__hibPopupOpenUntil=0;browser.runtime.onMessage.addListener(m=>{if(m&&m.type==='hib-popup-state')window.__hibPopupOpenUntil=m.open?Date.now()+600000:0;});}
+ const onMoveUnlessPopup=e=>{if(Date.now()<window.__hibPopupOpenUntil)return;onMove(e);};
+ document.addEventListener('pointerover',onMoveUnlessPopup,true);
+ document.addEventListener('pointermove',onMoveUnlessPopup,true);
  document.addEventListener('click',onClick,true);
  // STAGE 1 / CARD DETECTION — FINAL VERIFIED MODULE INTERFACE.
  // Read-only access for subsequent stages; no image/network/popup logic here.

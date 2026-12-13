@@ -1,4 +1,50 @@
 
+/* HIB395_UNWRAP_ENCODED_LINK: link wrappers that carry the real address inside
+ * their own address - base64 ("/nyaa/aHR0cHM6Ly93d3cu..."), base64url, or
+ * percent-encoded ("/out?url=https%3A%2F%2F...") - are read as the address they
+ * carry, so a wrapped DLsite/image-host link resolves like the direct link.
+ * Global rule, no site list: only a path segment or query value that decodes to
+ * a complete http(s) address is used, and never one pointing back at the page's
+ * own site (share buttons carry the current page). Nothing in the page changes. */
+globalThis.__hibUnwrapLink = globalThis.__hibUnwrapLink || ((value) => {
+  const isUrl = (text) => typeof text === 'string' && /^https?:\/\/[^\s<>"']{4,2000}$/i.test(text);
+  const fromB64 = (text) => {
+    if (!/^[A-Za-z0-9+/_-]{16,}={0,2}$/.test(text)) return null;
+    try {
+      let b = text.replace(/-/g, '+').replace(/_/g, '/');
+      while (b.length % 4) b += '=';
+      const out = atob(b);
+      return /^[\x20-\x7e]+$/.test(out) ? out : null;
+    } catch (error) { return null; }
+  };
+  const pct = (text) => { try { return decodeURIComponent(text); } catch (error) { return text; } };
+  const decode = (text) => {
+    for (const t of [text, pct(text)]) {
+      if (isUrl(t)) return t;
+      const b = fromB64(t);
+      if (isUrl(b)) return b;
+      if (b && isUrl(pct(b))) return pct(b);
+    }
+    return null;
+  };
+  let url;
+  try { url = new URL(value, location.href); } catch (error) { return value; }
+  if (!/^https?:$/.test(url.protocol)) return value;
+  const pieces = [...url.pathname.split('/').filter(Boolean).reverse().slice(0, 4)];
+  for (const [, v] of url.searchParams) pieces.push(v);
+  if (url.hash.length > 1) pieces.push(url.hash.slice(1));
+  const here = location.hostname.toLowerCase().replace(/^www\./, '');
+  for (const piece of pieces) {
+    const inner = decode(piece);
+    if (!inner) continue;
+    let target;
+    try { target = new URL(inner); } catch (error) { continue; }
+    if (target.hostname.toLowerCase().replace(/^www\./, '') === here) continue;
+    return target.href;
+  }
+  return value;
+});
+
 /* HIB 3.1.292: One-time per-page removal of obsolete media-only storage.
  * Site card definitions/rules and unrelated website data are untouched. */
 (() => {
@@ -340,6 +386,7 @@ function hib277HostMatches(host, base) {
   }
 
   function normalizeTarget(value) {
+    value = globalThis.__hibUnwrapLink(value);
     return (
       normalizeDlsiteUrl(
         value
@@ -4420,6 +4467,7 @@ function hib277HostMatches(host, base) {
   function normalizeHttp(
     value
   ) {
+    value = globalThis.__hibUnwrapLink(value);
     try {
       const url =
         new URL(

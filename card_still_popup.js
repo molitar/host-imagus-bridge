@@ -421,7 +421,10 @@ const origDims=new Map(); // original thumbnail url -> {width,height}, filled by
  * It is slower (opens an actual tab, can take several seconds), so it is used as a late upgrade -
  * the viewer opens immediately with whatever candidate is already found, then silently swaps to
  * this one if/when it resolves something larger. */
-async function dynamicGalleryResolve(dest){
+async function dynamicGalleryResolve(dest,original){
+ /* HIB395_DYNAMIC_SAME_ART: the post page also shows OTHER posts' thumbnails (related / recommended). Any picture of the page used to win when it was larger, so a
+  * card could show a different post's picture. Only a picture that is the same artwork as the card (same file name / id, isEquivalentArt) is accepted now. */
+ const same=u=>!original||isEquivalentArt(original,u,'DYNAMIC_GALLERY');
  try{
   if(!dest)return null;
   const r=await browser.runtime.sendMessage({type:'hib-img-dynamic-gallery',url:dest});
@@ -443,12 +446,13 @@ async function dynamicGalleryResolve(dest){
   let bestCandidate=null;
   if(Array.isArray(r.probed)&&r.probed.length){
    for(const c of r.probed){
+    if(!same(c.url)){console.info('[HIB IMAGE VERIFY]',{status:'DYNAMIC_GALLERY_OTHER_ART',destination:dest,candidate:c.url});continue;}
     console.info('[HIB IMAGE VERIFY]',{status:'DYNAMIC_GALLERY_CANDIDATE_VERIFIED',destination:dest,candidate:c.url,dimensions:[c.width,c.height]});
     if(!bestCandidate||c.width*c.height>bestCandidate.width*bestCandidate.height)bestCandidate=c;
    }
    return bestCandidate;
   }
-  for(const url of r.urls.slice(0,10)){   // a single post page rarely has more than a couple of real pictures; bounded so a large list never stalls the viewer
+  for(const url of r.urls.filter(same).slice(0,10)){   // a single post page rarely has more than a couple of real pictures; bounded so a large list never stalls the viewer
    const probed=await probe(url);
    console.info('[HIB IMAGE VERIFY]',{status:probed?'DYNAMIC_GALLERY_CANDIDATE_VERIFIED':'DYNAMIC_GALLERY_CANDIDATE_UNLOADABLE',destination:dest,candidate:url,dimensions:probed?[probed.width,probed.height]:null});
    if(probed&&(!bestCandidate||probed.width*probed.height>bestCandidate.width*bestCandidate.height))bestCandidate=probed;
@@ -456,23 +460,28 @@ async function dynamicGalleryResolve(dest){
   return bestCandidate;
  }catch(error){console.info('[HIB IMAGE VERIFY]',{status:'DYNAMIC_GALLERY_ERROR',destination:dest,error:String(error)});return null;}
 }
+/* HIB395_SIEVE_IN_TRACE: what the sieve did (no match, API refused, each file and its size) is kept for the image diagnostics capture; it was console-only. */
+let sieveInfo=null,sieveVideo=null;
+const posterInfo={};
 async function sieveResolve(dest,minArea=0){
+ sieveInfo={step:'start'};sieveVideo=null;
  try{
   const compat=window.HIBSieveCompat;
-  if(!compat){console.info('[HIB IMAGE VERIFY]',{status:'SIEVE_COMPAT_NOT_LOADED',destination:dest});return null;}
+  if(!compat){sieveInfo={step:'SIEVE_COMPAT_NOT_LOADED'};console.info('[HIB IMAGE VERIFY]',{status:'SIEVE_COMPAT_NOT_LOADED',destination:dest});return null;}
   if(!dest)return null;
   const stored=(await browser.storage.local.get('hibSieveDefinitionsV1')).hibSieveDefinitionsV1;
-  if(!stored||typeof stored!=='object'||!Object.keys(stored).length){console.info('[HIB IMAGE VERIFY]',{status:'SIEVE_NONE_STORED',destination:dest});return null;}
+  if(!stored||typeof stored!=='object'||!Object.keys(stored).length){console.info('[HIB IMAGE VERIFY]',{status:'SIEVE_NONE_STORED',destination:dest});sieveInfo={step:'SIEVE_NONE_STORED'};return null;}
   const m=compat.match(compat.parse(stored),dest);
-  if(!m){console.info('[HIB IMAGE VERIFY]',{status:'SIEVE_NO_MATCH',destination:dest,storedNames:Object.keys(stored)});return null;}
+  if(!m){console.info('[HIB IMAGE VERIFY]',{status:'SIEVE_NO_MATCH',destination:dest,storedNames:Object.keys(stored)});sieveInfo={step:'SIEVE_NO_MATCH'};return null;}
   if(!compat.sankakuCaptureInfo(m.captures)){
    console.info('[HIB IMAGE VERIFY]',{status:'SIEVE_MATCHED_NO_NATIVE_RESOLVER',destination:dest,sieve:m.name});
+   sieveInfo={step:'SIEVE_MATCHED_NO_NATIVE_RESOLVER',sieve:m.name};
    return null;
   }
   const cookieToken=(document.cookie.match(/accessToken=([^;]+)/)||[])[1];
   const manualToken=compat.extractManualToken(m.resolver);
   const ranked=await compat.resolveSankaku(m.captures,cookieToken||manualToken);
-  if(!ranked||!ranked.length){console.info('[HIB IMAGE VERIFY]',{status:'SIEVE_API_FAILED',destination:dest,sieve:m.name});return null;}
+  if(!ranked||!ranked.length){sieveInfo={step:'SIEVE_API_FAILED',sieve:m.name,token:cookieToken?'cookie':manualToken?'sieve':'none'};console.info('[HIB IMAGE VERIFY]',{status:'SIEVE_API_FAILED',destination:dest,sieve:m.name});return null;}
   /* HIB 3.1.327/328: a real capture showed the top-ranked candidate (file_url, "original" by
    * naming convention) resolve to a 392x150 placeholder/broken image - the field NAME is not
    * proof the file behind it is actually good. Try each ranked candidate in order. 3.1.327 only
@@ -482,14 +491,18 @@ async function sieveResolve(dest,minArea=0){
    * best (minArea, e.g. the thumbnail already on screen) to be accepted - "plausible" is not
    * good enough, it has to be a real upgrade - so a near-miss placeholder no longer stops the
    * loop from reaching a genuinely better candidate further down the ranked list. */
+  sieveInfo={step:'SIEVE_CANDIDATES',sieve:m.name,files:[]};
   for(const candidate of ranked){
+   /* a video post's 'original' is the video itself: not probed as a picture; kept for HIB395_FIRST_OR_HALF_FRAME */
+   if(/\.(?:mp4|webm|m4v|mov)(?:[?#]|$)/i.test(String(candidate.url))){if(!sieveVideo)sieveVideo=candidate.url;sieveInfo.files.push({quality:candidate.quality,url:String(candidate.url).split('?')[0],size:'video file'});continue;}
    const probed=await probe(candidate.url);
+   sieveInfo.files.push({quality:candidate.quality,url:String(candidate.url).split('?')[0],size:probed?[probed.width,probed.height]:'not a picture / did not load'});
    const big=probed&&probed.width>=300&&probed.height>=150&&probed.width*probed.height>minArea;
    console.info('[HIB IMAGE VERIFY]',{status:big?'SIEVE_CANDIDATE_VERIFIED':(probed?'SIEVE_CANDIDATE_TOO_SMALL':'SIEVE_CANDIDATE_UNLOADABLE'),destination:dest,sieve:m.name,quality:candidate.quality,candidate:candidate.url,dimensions:probed?[probed.width,probed.height]:null});
    if(big)return probed;
   }
   return null;
- }catch(error){console.info('[HIB IMAGE VERIFY]',{status:'SIEVE_RESOLVE_ERROR',destination:dest,error:String(error)});return null;}
+ }catch(error){console.info('[HIB IMAGE VERIFY]',{status:'SIEVE_RESOLVE_ERROR',destination:dest,error:String(error)});sieveInfo={step:'SIEVE_RESOLVE_ERROR',error:String(error).slice(0,120)};return null;}
 }
 async function destinationPoster(card,originalUrl,explicitUrl){
   const dest=destinationOf(card,explicitUrl);
@@ -542,6 +555,8 @@ async function destinationPoster(card,originalUrl,explicitUrl){
      const result=await probe(entry.url);return result?{...result,...entry}:null;
     }));
     verified.push(...found.filter(Boolean));
+    /* HIB395_POSTER_IN_TRACE: what the card's own page offered (source, size, same art or not) goes into the image diagnostics capture too */
+    try{(posterInfo[dest]=posterInfo[dest]||[]).push({stage,files:unique.map((entry,i)=>({source:entry.source,url:String(entry.url).split('?')[0],size:found[i]?[found[i].width,found[i].height]:'did not load',sameArt:isEquivalentArt(originalUrl,entry.url,entry.source,entry)}))});}catch(_){}
     console.info('[HIB IMAGE VERIFY]',{status:'CANDIDATES_PROBED',stage,destination:dest,results:unique.map((entry,i)=>({source:entry.source,url:entry.url,loaded:!!found[i],dimensions:found[i]?[found[i].width,found[i].height]:null,identityMatch:isEquivalentArt(originalUrl,entry.url,entry.source,entry),rank:entry.rank})),ms:Math.round(performance.now()-started)});
     const valid=found.filter(x=>x&&x.width>=300&&x.height>=150&&x.rank>=3
       &&isEquivalentArt(originalUrl,x.url,x.source,x));
@@ -610,6 +625,48 @@ function endPending(){
   const style=document.createElement('style');style.textContent='@keyframes hib-preview-spin{to{transform:rotate(360deg)}}';
   spinner.append(style,ring);document.documentElement.append(spinner);pendingSpinner=spinner;
  }
+ /* HIB395_FIRST_OR_HALF_FRAME: a video post has no still bigger than its card preview (Sankaku: the API's only file is the video). The user found the card
+  * thumbnail is the video's FIRST frame or its HALFWAY frame. Only those two frames are compared with the card thumbnail (shrunk to 32x18); the one that
+  * matches is opened at full size (max 1920 wide). Neither matches, or no answer within the time limit = null, the card preview stays. */
+ function firstOrHalfFrame(videoUrl,thumbUrl,budgetMs){
+  const W=32,H=18;
+  const sig=src=>{const c=document.createElement('canvas');c.width=W;c.height=H;const x=c.getContext('2d',{willReadFrequently:true});x.drawImage(src,0,0,W,H);return x.getImageData(0,0,W,H).data;};
+  const diff=(a,b)=>{let t=0;for(let i=0;i<a.length;i+=4)t+=Math.abs(a[i]-b[i])+Math.abs(a[i+1]-b[i+1])+Math.abs(a[i+2]-b[i+2]);return Math.round(t/(W*H*3)*10)/10;};
+  return new Promise(resolve=>{
+   const info={checked:[]};let done=false;
+   const video=document.createElement('video');video.muted=true;video.preload='auto';video.playsInline=true;video.crossOrigin='anonymous';
+   // a video that is not in the page may keep showing its old frame after a seek: it is placed in the page, 2x2 px, invisible, for the check
+   video.style.cssText='position:fixed!important;left:0!important;top:0!important;width:2px!important;height:2px!important;opacity:0!important;pointer-events:none!important;z-index:-1!important;';
+   (document.body||document.documentElement).appendChild(video);
+   const finish=(frame,why)=>{if(done)return;done=true;clearTimeout(timer);try{video.pause();video.removeAttribute('src');video.load();video.remove();}catch(_){}resolve({frame,info:{...info,why}});};
+   const timer=setTimeout(()=>finish(null,'time limit'),budgetMs);
+   const ref=new Promise(res=>{const im=new Image();im.crossOrigin='anonymous';im.onload=()=>{try{res(sig(im));}catch(_){res(null);}};im.onerror=()=>res(null);im.src=thumbUrl;});
+   /* 'seeked' can come before the new frame is shown (the old frame was read: a false 'no match'): wait for the frame itself (requestVideoFrameCallback), 400 ms at most */
+   const seek=t=>new Promise(r=>{let sk=false,fr=!video.requestVideoFrameCallback;const end=()=>{if(sk&&fr)r(true);};
+    if(!fr)video.requestVideoFrameCallback(()=>{fr=true;end();});
+    const on=()=>{video.removeEventListener('seeked',on);sk=true;setTimeout(()=>{fr=true;end();},400);end();};video.addEventListener('seeked',on);
+    try{video.currentTime=t;}catch(_){video.removeEventListener('seeked',on);r(false);}});
+   const grab=()=>{const w=Math.min(1920,video.videoWidth),h=Math.round(w*video.videoHeight/video.videoWidth);const c=document.createElement('canvas');c.width=w;c.height=h;c.getContext('2d').drawImage(video,0,0,w,h);c.toBlob(b=>finish(b?{src:URL.createObjectURL(b),width:w,height:h}:null,b?'matched':'frame could not be saved'),'image/webp',.92);};
+   video.addEventListener('error',()=>finish(null,'video did not load'),{once:true});
+   video.addEventListener('loadeddata',async()=>{
+    try{
+     const r=await ref;if(!r){finish(null,'card thumbnail could not be read');return;}
+     const D=Number.isFinite(video.duration)&&video.duration>0?video.duration:0;
+     // first frame: the one shown now (no seek). Halfway: Firefox shows a wrong (old) picture after the FIRST seek of a freshly loaded video
+     // (tested in Firefox 160: every later seek is right), so one warm-up seek just before the halfway point is made first.
+     const s0=sig(video);let d=diff(s0,r);info.checked.push({frame:'first',at:0,difference:d});
+     if(d<=20){grab();return;}
+     if(D&&!done){
+      const t=D/2;await seek(Math.max(0,t-1));if(done)return;await seek(t);const s1=sig(video);
+      d=diff(s1,r);info.checked.push({frame:'half',at:Math.round(t*10)/10,difference:d});
+      if(d<=20&&!done){grab();return;}
+     }
+     finish(null,'neither the first nor the halfway frame looks like the card thumbnail');
+    }catch(e){finish(null,'error '+String(e).slice(0,80));}
+   },{once:true});
+   video.src=videoUrl;video.load();
+  });
+ }
  function extractFrame(url){
   if(frameCache.has(url))return Promise.resolve(frameCache.get(url));
   if(pendingFrames.has(url))return pendingFrames.get(url);
@@ -657,6 +714,7 @@ function endPending(){
    console.info('[HIB IMAGE VERIFY]',{status:original?'TARGET_VERIFIED':'TARGET_DETECTED',original:media.src,dimensions:[best.width,best.height],destination:destinationOf(media.card,media.destination)});
    const dest=destinationOf(media.card,media.destination);
    const sieveResult=await Promise.race([sieveResolve(dest,best.width*best.height),new Promise(resolve=>setTimeout(()=>resolve(null),6000))]);
+   traceQuality(media,'SIEVE_OUTCOME',{sieve:sieveInfo||{step:'timed out (6 s)'}});
    let posterTask=null,posterResult=null;
    const timedOut={timeout:true};
    if(sieveResult&&sieveResult.width>=300&&sieveResult.height>=150&&sieveResult.width*sieveResult.height>best.width*best.height){
@@ -672,6 +730,7 @@ function endPending(){
    const waitStart=performance.now();
    const sankakuPost=/^https?:\/\/[^/]*sankakucomplex\.com\/(?:en\/)?posts\/[^/?#]+/i.test(dest||'');const posterWaitMs=sankakuPost?10000:3200;posterResult=await Promise.race([posterTask,new Promise(resolve=>setTimeout(()=>resolve(timedOut),posterWaitMs))]);
    const poster=posterResult===timedOut?null:posterResult;
+   traceQuality(media,'PAGE_PICTURES',{page:posterInfo[dest]||(posterResult===timedOut?'still searching':'none found')});
    console.info('[HIB IMAGE VERIFY]',{status:posterResult===timedOut?'DISCOVERY_TIMEOUT':poster?'CANDIDATE_RETURNED':'NO_MATCHING_CANDIDATE',waitMs:Math.round(performance.now()-waitStart),destination:dest,candidate:poster?.url||null,dimensions:poster?[poster.width,poster.height]:null});
    if(poster&&poster.width>=300&&poster.height>=150&&poster.width*poster.height>best.width*best.height){
     best=poster;
@@ -687,6 +746,11 @@ function endPending(){
     for(const alt of alternatives)
      if(alt&&alt.width*alt.height>best.width*best.height)best=alt;
    }
+   }
+   if(sieveVideo&&run===pendingRun&&best.width*best.height<1280*720){   // HIB395_FIRST_OR_HALF_FRAME
+    const m=await firstOrHalfFrame(sieveVideo,media.src,6000);
+    traceQuality(media,'VIDEO_POST_FRAME',{video:String(sieveVideo).split('?')[0],frame:m.frame?[m.frame.width,m.frame.height]:null,match:m.info});
+    if(m.frame&&m.frame.width*m.frame.height>best.width*best.height)best={url:m.frame.src,width:m.frame.width,height:m.frame.height};
    }
    // Video is a last resort, not an unconditional resolution upgrade.
    if(best.width>0&&best.width<300){
@@ -743,7 +807,7 @@ function endPending(){
    // page's own JS swaps in afterward) - but it was never traced either way, so a diagnostics
    // capture taken before it finishes (it opens a real hidden tab, several seconds) showed nothing
    // about it at all. Both outcomes are now recorded.
-   dynamicGalleryResolve(dest).then(late=>{
+   dynamicGalleryResolve(dest,media.src).then(late=>{
     if(late&&late.width>=300&&late.height>=150&&late.width*late.height>best.width*best.height&&photo&&token===serial&&host&&host.isConnected){
      best=late;photo.src=late.url;
      console.info('[HIB IMAGE VERIFY]',{status:'DYNAMIC_GALLERY_UPGRADE_APPLIED',selected:late.url,dimensions:[late.width,late.height]});

@@ -266,7 +266,10 @@
        * player tries destination first (the common case, same-origin pages), this only when that comes back empty. */
       let sourceFrame;try{const sf=new URL(spec?.referrer||'');if(sf.protocol==='https:'&&sf.href!==dest)sourceFrame=sf.href;}catch(_){}
       send({type:'open',url:media.href,engine,site:spec?.site||location.hostname,title:heading.textContent,audio:active.audio,destination:dest,sourceFrame,resumeAt:saved&&Number.isFinite(saved.t)?saved.t:undefined});}
-      try{frame.focus();frame.contentWindow&&frame.contentWindow.focus();}catch(_){}   // RC507: the keyboard belongs to the player as soon as it opens (a site's own Left/Right page keys must not get the arrows)attachSubtitles();
+      try{frame.focus();frame.contentWindow&&frame.contentWindow.focus();}catch(_){}   // RC507: the keyboard belongs to the player as soon as it opens (a site's own Left/Right page keys must not get the arrows)
+      /* HIB395_SUBS_CALL_RESTORED: this call had slipped onto the end of the comment line above, so it never ran. Subtitles then only arrived when the
+       * lookup finished AFTER the player was handed its source (the ready event below); a lookup that finished first was dropped = no subs, at random. */
+      void attachSubtitles();
       if(!(spec?.subtitles?.tracks?.length)&&spec?.subtitles?.format==='ass'&&spec?.subtitles?.url){send({type:'ass-subtitle-url',url:spec.subtitles.url});}   // RC441: a track list replaces the single legacy subtitle
     };
     const onMessage=e=>{

@@ -1,3 +1,6 @@
+/* HIB395_POPUP_PAUSES_HOVER: while this toolbar panel is open the page under it still gets the mouse; a card or video under the panel started a hover
+ * scan / player that took the focus and closed the panel. The page is told the panel is open (and again when it closes) so its hover handlers wait. */
+try{browser.tabs.query({active:true,currentWindow:true}).then(t=>{const id=t&&t[0]&&t[0].id;if(Number.isInteger(id)){const port=browser.runtime.connect({name:'hib-popup-open'});port.postMessage({tab:id});}}).catch(()=>{});}catch(_){}
 "use strict";
 
 (async () => {
@@ -133,11 +136,11 @@
       }catch(_){return false;}
     };
     if(!confirm(
-      "Clear HIB test results for "+host+"?\n\n"+
-      "Removes saved video-verification and landing-page results "+
-      "for this host, then reloads its open tabs.\n\n"+
-      "Keeps website cookies/login, site registration, learned "+
-      "rules, player profiles, and all other sites."
+      "Clear everything HIB saved for "+host+"?\n\n"+
+      "Removes all of this site's saved HIB data (scan and landing results, learned rules, player profiles, saved resolution, "+
+      "subtitle size and so on), then reloads its open tabs.\n\n"+
+      "Keeps: card rules (the card picker has its own Clear), the site being enabled, website cookies/login, "+
+      "global settings, and all other sites."
     ))return;
 
     rc207Reset.disabled=true;
@@ -172,10 +175,38 @@
         }
       }
 
+      /* HIB395_CLEAR_SITE_RESOLUTION: a resolution picked in the player is saved for the site and outranks the global Preferred quality;
+       * clearing the site's test data puts it back on the global setting too. */
+      const qStore=(await browser.storage.local.get("hibVideoQualityBySite")).hibVideoQualityBySite||{};
+      const quality={...qStore};let removedQuality=0;
+      for(const key of Object.keys(quality))if(matchesHost(key)||matchesHost("https://"+key+"/")){delete quality[key];removedQuality++;}
       await browser.storage.local.set({
         hibRc122LandingPages:landing,
-        hibRc291VerifiedEpisodeMedia:media
+        hibRc291VerifiedEpisodeMedia:media,
+        hibVideoQualityBySite:quality
       });
+
+      /* HIB395_CLEAR_ALL_SITE_DATA (user rule 2026-12-12): this is a diagnostic reset - EVERY record HIB keeps for this site goes (learned scan
+       * results, verified rules, player profiles, engines, resolution, subtitle size, ...), not only the landing/verified lists. Kept: the card
+       * rules/layouts (the card picker has its own Clear), the site's registration (enabled + media mode + image opt-in), image sieves, and
+       * global settings (plain values, not per-site lists). Generic: any stored per-site map or host list is swept. */
+      let removedOther=0;
+      {
+        const KEEP=new Set(["enabledSites","siteMediaModes","hibImageSiteHosts","hibRc122LandingPages","hibRc291VerifiedEpisodeMedia","hibVideoQualityBySite","hibBackupFolderId"]);
+        const keepKey=k=>KEEP.has(k)||/card/i.test(k)||/sieve/i.test(k)||/token|secret|password|credential|auth|cookie|api.?key/i.test(k);
+        const isHost=v=>{if(typeof v!=="string"||!v)return false;const t=v.trim().toLowerCase().replace(/^www\./,"");return t===host||matchesHost(v)||(!/^[a-z]+:/.test(t)&&matchesHost("https://"+t));};
+        const hit=(k,v)=>isHost(k)||(v&&typeof v==="object"&&!Array.isArray(v)&&["host","site","url","destination","origin","cacheKey","page"].some(f=>isHost(v[f])));
+        const all=await browser.storage.local.get(null);
+        const out={};
+        for(const [k,v] of Object.entries(all)){
+          if(keepKey(k)||!v||typeof v!=="object")continue;
+          if(Array.isArray(v)){const nv=v.filter(e=>!(isHost(e)||hit("",e)));if(nv.length!==v.length){out[k]=nv;removedOther+=v.length-nv.length;}continue;}
+          const nv={...v};let n=0;for(const [ek,ev] of Object.entries(v))if(hit(ek,ev)){delete nv[ek];n++;}
+          if(n){out[k]=nv;removedOther+=n;}
+        }
+        if(Object.keys(out).length)await browser.storage.local.set(out);
+        console.info("[HIB 3.2.395]",{status:"CLEAR_SITE_ALL",host,keys:Object.keys(out),removed:removedOther});
+      }
 
       const check=await browser.storage.local.get(keys);
       for(const [key,value] of Object.entries(
@@ -212,9 +243,9 @@
       stateNode.textContent=
         "HIB test data cleared for "+host+
         ": "+removedLanding+" landing, "+removedMedia+
-        " verified; "+reloaded+" tab(s) reloaded"+
+        " verified"+(removedQuality?", saved resolution reset":"")+", "+removedOther+" other record(s); "+reloaded+" tab(s) reloaded"+
         (failed?", "+failed+" reload(s) failed":"")+
-        ". Website cookies and settings untouched.";
+        ". Card rules, site enable, cookies and global settings kept.";
     }catch(error){
       stateNode.textContent=
         "Clear Site Test Data failed: "+String(error);
@@ -669,8 +700,8 @@
       const q=document.createElement('select');
       q.className='hibSiteQuality';
       q.setAttribute('aria-label','Preferred video resolution for '+site);
-      q.title='Saved resolution for this site; player changes are saved automatically';
-      for(const [value,text] of [['','Global default'],['highest','Best'],['auto','Auto'],['2160','4K / 2160p'],['1440','1440p'],['1080','1080p'],['720','720p'],['480','480p'],['360','360p'],['240','240p']]){
+      q.title='Auto = closest to Preferred quality. A resolution picked by hand in the player is saved here; picking Auto in the player resets it';
+      for(const [value,text] of [['','Auto (Preferred quality)'],['highest','Best'],['auto','Auto'],['2160','4K / 2160p'],['1440','1440p'],['1080','1080p'],['720','720p'],['480','480p'],['360','360p'],['240','240p']]){
        const opt=document.createElement('option');opt.value=value;opt.textContent=text;q.appendChild(opt);
       }
       try{const data=await browser.storage.local.get(qualityKey);q.value=data[qualityKey]?.[site]||'';}catch(_){q.value='';}
