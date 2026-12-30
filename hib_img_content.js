@@ -774,6 +774,34 @@ function hib277HostMatches(host, base) {
           if (prev) { add(prev, "link:" + u); out[out.length - 1].up = [u]; } else add(u);
         } else if (prev) add(prev);
       }
+      /* HIB397_REDDIT_TEXT_POST_PICTURES: a text post has no picture of its own;
+       * its pictures are embedded or linked in the post text. */
+      if (!out.length && d.is_self) {
+        const text = String(d.selftext || "");
+        const fileId = name => name.replace(/^(?:[\w%]+-)+/, "");
+        const re = /https?:\/\/(?:(preview|i)\.redd\.it|i\.imgur\.com)\/([\w%-]+)\.(jpe?g|png|gif|webp)(?!\w|\.\w)(\?[^\s)\]"'<>]*)?/gi;
+        const embedded = [];
+        for (const m of text.matchAll(re)) {
+          const link = m[0].replace(/&amp;/g, "&");
+          if (!m[1]) { add(link); continue; }                                  /* imgur */
+          const id = fileId(m[2]);
+          const original = "https://i.redd.it/" + id + "." + m[3];
+          if (m[1].toLowerCase() === "i") { add(link, id); continue; }
+          add(link, id);                                                        /* the preview address works as written; the original replaces it when it loads and is larger */
+          const item = out.find(o => o.key === id.toLowerCase());
+          if (item && !item.up.length) item.up = [original];
+        }
+        /* pictures uploaded into the text that the text itself does not spell out */
+        for (const mediaId of Object.keys(mm)) {
+          const e = mm[mediaId];
+          if (!e || e.status === "failed" || !e.s) continue;
+          if (e.s.u) {
+            let up = ""; try { const x = new URL(e.s.u); up = x.hostname === "preview.redd.it" ? "https://i.redd.it" + x.pathname : x.href; } catch (er) {}
+            embedded.push([up || e.s.u, mediaId]);
+          } else if (e.s.gif) embedded.push([e.s.gif, mediaId]);
+        }
+        for (const [url, mediaId] of embedded) add(url, mediaId);
+      }
       if (!out.length && !depth && Array.isArray(d.crosspost_parent_list) && d.crosspost_parent_list[0]) return redditItems(d.crosspost_parent_list[0], 1);
       return out;
     }

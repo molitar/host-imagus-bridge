@@ -1034,31 +1034,62 @@ async function hibRc133StoreVerifiedRule(target,engine,format){
 }
 /* RC297: does an observed video candidate look like an advertisement rather than the episode?
  * Small player, a standard ad size in its address, or a known ad network. */
+/* 3.2.399 TEST: WHY DID THE SCAN REJECT THE VIDEO? When a scan gives up, one line per frame and per video address goes into the card's Tab Diagnostics. Addresses are cut to host and last part, without the query. */
+const hibScanShort=u=>{try{const x=new URL(u);return x.protocol==='blob:'||x.protocol==='data:'?x.protocol+' stream':x.host+' …'+x.pathname.slice(-48);}catch(_){return String(u).split('?')[0].slice(-48);}};
+function hibScanReport(tabId,pageUrl,history,frameNotes,errors,ms,previewCard){
+ try{
+  const push=(event,detail)=>{if(Number.isInteger(tabId))rc386PushForTab(tabId,event,detail);else globalThis.rc386Push(event,detail);};
+  const page=hibScanShort(pageUrl);
+  push('RC386_SCAN_WHY_SUMMARY',{page,seconds:Math.round(ms/100)/10,videoAddresses:history.size,previewCard:!!previewCard,frames:frameNotes.size,errors:[...errors].slice(0,6).map(e=>String(e).slice(0,120))});
+  for(const [href,f] of [...frameNotes].slice(0,10))push('RC386_SCAN_WHY_FRAME',{page,frame:hibScanShort(href),...f});
+  for(const h of [...history.values()].slice(0,20)){
+   let verdict;
+   try{const c={...h};verdict=hibRc297LooksLikeAd(c)?'rejected as advert: '+c._why:(!(h.maxAdvance>=1)?'found, but never seen playing forward':'played, but not accepted');}catch(_){verdict='unknown';}
+   push('RC386_SCAN_WHY_VIDEO',{page,verdict,kind:h.kind,src:hibScanShort(h.url),frame:hibScanShort(h.frame),box:(h.w||0)+'x'+(h.h||0),duration:Math.round(h.maxDuration||0),reached:Math.round((h.maxMediaTime||0)*10)/10,advanced:Math.round((h.maxAdvance||0)*10)/10,readyState:h.readyState||0});
+  }
+ }catch(e){console.warn('[HIB SCAN_WHY]',String(e));}
+}
+/* 3.2.399: A PAGE THAT ONLY HAS A PREVIEW. Some sites give a visitor who is not a member a one-minute preview as the whole video. When, after 8 s, everything the scan found is either an advert or a preview, a preview that
+ * is really playing in a big player is accepted. Every advert test (address, size, sponsor folder) still applies to it, and any real video found wins. */
+function hibAllowPreview(history,previewCard){
+ try{
+  const list=[...history.values()];
+  if(list.some(h=>!h._previewOk&&!hibRc297LooksLikeAd(h)))return;
+  for(const h of list){
+   let path='';try{path=new URL(h.url).pathname.toLowerCase();}catch(_){continue;}
+   const named=/(?:^|[^a-z])(?:preview|previews|sample|trailer|teaser)(?:[^a-z]|$)/.test(path);
+   if(!named&&!previewCard)continue;   // 3.2.400: the card's own label counts, whatever the file is called
+   if(!(h.maxAdvance>=1&&h.w>=280&&h.h>=150))continue;
+   if(hibRc297LooksLikeAd({...h,_previewOk:true}))continue;
+   h._previewOk=true;console.info('[HIB 3.2.399]',{status:'PREVIEW_ACCEPTED',url:String(h.url).split('?')[0].slice(-60)});
+  }
+ }catch(_){}
+}
 function hibRc297LooksLikeAd(h,allowVerifiedSingleShort=false){
  try{
   // RC447: the scan popup is small (560x360), so a real player can render only ~419x209 (xanimeporn): that is 87,571 px^2 and was dropped as an "ad"
   // by the old 120,000 px^2 floor, although the video played. The floor is 80,000 now (a 300x250 banner ad is 75,000 and is still caught).
   /* 3.1.119 (from 3.1.51): a video of a minute or longer that has really advanced is not a banner, however small its box is (Sankaku squeezes its player to about 478x98 inside the scan window; the real 15 min episode was dropped as an ad). */
   const hibLongPlayed=h.maxDuration>=60&&h.maxAdvance>=1&&h.maxMediaTime>=1;
-  if(!allowVerifiedSingleShort&&!hibLongPlayed&&h.w>0&&h.h>0&&(h.w<200||h.h<120||h.w*h.h<80000))return true;
+  if(!h._previewOk&&!allowVerifiedSingleShort&&!hibLongPlayed&&h.w>0&&h.h>0&&(h.w<200||h.h<120||h.w*h.h<80000)){h._why='player box too small';return true;}
   // RC346: an episode is longer than a minute; a clip whose duration is known and shorter is an ad
   // RC448: a known duration under a minute is suspicious (ads are short) -> it was held back for 20 s. nhentai34.com's rule34video embeds are SHORT CLIPS that start
   // playing at once in a big player (513x289): they waited the full 20 s (24 s per hover, the "spins forever" complaint). A video that fills the player area
   // (>= 80,000 px^2; banner ads are 300x250 = 75,000) and whose address is not ad-like is accepted after 5 s instead of 20 s.
-  if(!allowVerifiedSingleShort&&h.kind!=='hlsManifest'&&h.kind!=='configSource'&&h.maxDuration>0&&h.maxDuration<60&&Date.now()-(h.seenAtWall||0)<((h.w*h.h>=80000)?5000:20000))return true; // still short after the grace period with nothing longer: a genuinely short episode
+  if(!h._previewOk&&!allowVerifiedSingleShort&&h.kind!=='hlsManifest'&&h.kind!=='configSource'&&h.maxDuration>0&&h.maxDuration<60&&Date.now()-(h.seenAtWall||0)<((h.w*h.h>=80000)?5000:20000)){h._why='shorter than a minute (grace time not over)';return true;} // still short after the grace period with nothing longer: a genuinely short episode
   const hay=(String(h.url||'')+' '+String(h.frame||'')).toLowerCase();
-  if(/(?:^|[^0-9])(?:300x250|728x90|160x600|300x600|320x50|970x250|468x60|360x70|300x100)(?:[^0-9]|$)/.test(hay))return true;
-  if(/(?:adshow|adserver|doubleclick|googlesyndication|imasdk|exoclick|trafficjunky|juicyads|jads[.]co|emberglade|storagexhd|sadbaguette|greentrafsa|trackwilltrk|popunder|preroll|syndication|banner|mmcdn|roomad|chaturbate|bkcdn|bxcdn|sacdnssedge|havenclick|flixcdn|realsrv|tsyndicate|clickadu|adsterra|propeller|popcash|livejasmin|stripcdn)/.test(hay))return true;
+  if(/(?:^|[^0-9])(?:300x250|728x90|160x600|300x600|320x50|970x250|468x60|360x70|300x100)(?:[^0-9]|$)/.test(hay)){h._why='advert size in the address';return true;}
+  if(/(?:adshow|adserver|doubleclick|googlesyndication|imasdk|exoclick|trafficjunky|juicyads|jads[.]co|emberglade|storagexhd|sadbaguette|greentrafsa|trackwilltrk|popunder|preroll|syndication|banner|mmcdn|roomad|chaturbate|bkcdn|bxcdn|sacdnssedge|havenclick|flixcdn|realsrv|tsyndicate|clickadu|adsterra|propeller|popcash|livejasmin|stripcdn)/.test(hay)){h._why='advert host or word in the address';return true;}
   // A preview / teaser / trailer / hover thumbnail clip is not the episode (a landing page that needs a Watch click).
   const path=(()=>{try{return new URL(h.url).pathname.toLowerCase();}catch(_){return String(h.url||'').toLowerCase();}})();
   // RC448: ...unless it is the PAGE'S MAIN PLAYER and it really plays: watchhentai.net serves a non-member only "<name>-preview.mp4" in its one big player (the
   // site's own player plays nothing else), and HIB must hand that to its player instead of spinning until the scan gives up. A preview that merely sits in a
   // card/hero (small, not advancing) is still dropped.
   const mainPlayerPlaying=(h.kind==='currentSrc'&&h.maxAdvance>=1&&h.w*h.h>=80000)||(h.kind==='configSource'&&h.maxAdvance>=3&&!(h.w*h.h)&&(h.readyState||0)>=2);
-  if(!mainPlayerPlaying&&/(?:^|[^a-z])(?:preview|previews|teaser|trailer|heatmap|thumb|thumbs|sample)(?:[^a-z]|$)/.test(path))return true;
-  if(/[/](?:ads?|bnr|banners?)[/]/.test(path))return true;
+  if(!h._previewOk&&!mainPlayerPlaying&&/(?:^|[^a-z])(?:preview|previews|teaser|trailer|heatmap|thumb|thumbs|sample)(?:[^a-z]|$)/.test(path)){h._why='preview / trailer / thumb / sample address';return true;}
+  if(/[/](?:ads?|bnr|banners?)[/]/.test(path)){h._why='ads / banner folder';return true;}
   /* 3.0.7.19: sponsor folders. miohentai.com served its partner advertisement as cdn.../partners/PI_720p.mp4, which played, advanced and was taken for the episode. */
-  if(/(?:^|[\/_-])(?:adverts?|advertis(?:e|es|ing|ements?)|promos?|promotions?|partners?|sponsors?|sponsored|affiliates?)(?:[\/_-]|$)/.test(path))return true;
+  if(/(?:^|[\/_-])(?:adverts?|advertis(?:e|es|ing|ements?)|promos?|promotions?|partners?|sponsors?|sponsored|affiliates?)(?:[\/_-]|$)/.test(path)){h._why='sponsor / promo / partner folder';return true;}
  }catch(_){}
  return false;
 }
@@ -1148,7 +1179,7 @@ const hibRc133ResolveMedia=(msg,sender)=>{
   // resource-timing list (buffer full / worker requests). Watch the discovery tab's network requests instead.
   let popupManifestListener=null,popupManifestHdrListener=null;const popupNetManifests=new Set();let popupMediaListener=null;const popupNetMedia=new Set();
   const observedOrigins=new Set([target.origin]);
-  const history=new Map(), errors=new Set();let last={}, diagnosticSnapshots=[], tick=0;
+  const history=new Map(), errors=new Set(), hibFrameNotes=new Map();let last={}, diagnosticSnapshots=[], tick=0;
   // RC126: referenced after the polling loop as well as within it.
   let rc114PermissionState='unknown';
   const popupDomCaptions=new Set();
@@ -1698,6 +1729,10 @@ const hibRc133ResolveMedia=(msg,sender)=>{
     const frames=rows.map(x=>x?.result??x).filter(Boolean);
     framesExamined=Math.max(framesExamined,frames.length);
     for(const f of frames){
+     try{const n=hibFrameNotes.get(f.href)||{videos:0,addresses:0,advanced:0,readyState:0,playerError:''};   /* 3.2.399 TEST */
+      n.videos=Math.max(n.videos,f.videoCount||0);n.addresses=Math.max(n.addresses,(f.sources||[]).length);
+      for(const p of f.playback||[]){n.advanced=Math.max(n.advanced,Math.round((p.advanced||0)*10)/10);n.readyState=Math.max(n.readyState,p.readyState||0);if(p.errors&&p.errors.length)n.videoErrors=p.errors.slice(0,3);}
+      if(f.playerError)n.playerError=f.playerError;hibFrameNotes.set(f.href,n);}catch(_){}
      for(const u of f.captionUrls||[])popupDomCaptions.add(u);
      try { const u=new URL(f.href);if(/^https?:$/.test(u.protocol))observedOrigins.add(u.origin); }catch(_){}
      for(const p of f.playback||[])for(const e of p.errors||[])errors.add(e);
@@ -1713,6 +1748,7 @@ const hibRc133ResolveMedia=(msg,sender)=>{
       for(const p of f.playback||[]){h.maxAdvance=Math.max(h.maxAdvance,p.advanced||0);h.playAttempts=Math.max(h.playAttempts,p.attempts||0);}
      }
     }
+    if(Date.now()-began>=8000)hibAllowPreview(history,msg.previewCard===true);
     // RC448 diagnostics: one line every ~2 s describing what the scan sees (visible in HIB_SCANLOG.txt)
     if(!window.__hibTickLog||Date.now()-window.__hibTickLog>1900){window.__hibTickLog=Date.now();
      console.info('[HIB RC448 TICK]',{t:Date.now()-began,clicks:hibClicks,tries:hibClickTries,frames:frames.length,hist:[...history.values()].slice(0,4).map(h=>({k:h.kind,u:String(h.url).slice(-26),adv:Math.round((h.maxAdvance||0)*10)/10,rs:h.readyState,w:h.w,h:h.h}))});}
@@ -2062,6 +2098,7 @@ const hibRc133ResolveMedia=(msg,sender)=>{
     diagnosticSnapshots,autoplayErrors:[...errors],autoplayPermission,
     candidateUrl:candidates.length===1?candidates[0].url:null, popupAttempted:true,
     error:'popup discovery exhausted; do not open a legacy background tab'};
+   hibScanReport(priorTab,target.href,history,hibFrameNotes,errors,Date.now()-began,msg.previewCard);
    // Saved across popup closure; user can inspect without racing the tab.
    await browser.storage.local.set({hibRc75LastDiscovery:{...result,at:Date.now(),pageHref:target.href}}).catch(()=>{});
    console.log('[HIB TEST RC75] POPUP_DIAGNOSTICS_SAVED',result);
@@ -2815,11 +2852,11 @@ browser.runtime.onMessage.addListener((msg,sender)=>{
   await hibRc321EnsureNoScanWindows();
   console.info('[HIB RC276]',{status:'LEGACY_CORE_ENTERED',page:target.href});
   const hibScanT0=Date.now();
-  let original=await hibRc133ResolveMedia({type:'hib-test-global-rendered-media',pageUrl:target.href,rc276Bridge:true,knownSource:msg.knownSource},sender);
+  let original=await hibRc133ResolveMedia({type:'hib-test-global-rendered-media',pageUrl:target.href,rc276Bridge:true,knownSource:msg.knownSource,previewCard:msg.previewCard===true},sender);
   console.info('[HIB 3.1.114]',{status:'RESOLVE_PASS',pass:1,elapsedMs:Date.now()-hibScanT0,ok:!!original?.ok,verified:!!original?.verified,error:String(original?.error||'').slice(0,100)||null,autoplay:original?.autoplayPermission?.status||null,busy:!!original?.busy,landing:!!original?.landing});
   if(original?.autoplayPermission&&['allowed-after-close','recheck-after-close'].includes(original.autoplayPermission.status)){
    console.info('[HIB RC108]',{status:'RESUME_DISCOVERY_AFTER_PERMISSION',after:original.autoplayPermission.status});
-   original=await hibRc133ResolveMedia({type:'hib-test-global-rendered-media',pageUrl:target.href,rc276Bridge:true,permissionRetry:true},sender);
+   original=await hibRc133ResolveMedia({type:'hib-test-global-rendered-media',pageUrl:target.href,rc276Bridge:true,permissionRetry:true,previewCard:msg.previewCard===true},sender);
    console.info('[HIB 3.1.114]',{status:'RESOLVE_PASS',pass:2,why:'autoplay-permission-retry',elapsedMs:Date.now()-hibScanT0,ok:!!original?.ok,verified:!!original?.verified,error:String(original?.error||'').slice(0,100)||null,autoplay:original?.autoplayPermission?.status||null,busy:!!original?.busy,landing:!!original?.landing});
   }
   if(original?.busy)return {busy:true,error:original.error||'busy',sources:[]};

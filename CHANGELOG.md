@@ -1,5 +1,27 @@
 # Changelog
 
+## 3.2.406 — signed by Mozilla: DASH download, DASH HEVC picture, resolution rules
+
+### Downloads
+* **DASH videos can be downloaded** (on-demand, unprotected streams), at the resolution you are watching. With the optional FFmpeg Companion you get one MKV file; without it, separate video and audio files.
+* A dropped connection or a temporary server error no longer ends a DASH download.
+* The download check mark stays for as long as the player is open. Click it to get the download button back.
+
+### Playback
+* A DASH HEVC video that played sound with a black picture now shows the picture. HIB tries the browser's own decoder first and decodes in software if that fails (software decoding uses more CPU).
+
+### Resolution
+* Auto picks your *Preferred quality*, or the closest resolution to it.
+* The resolution menu turns red only when you are below your Preferred quality and the video offers that quality or higher.
+* Changing Preferred quality applies to a player that is already open.
+
+### Cards
+* A short clip on a card labelled Preview, Trailer, Teaser or Sample can be played when nothing longer is found.
+* Reddit text posts show the pictures from the post's text.
+
+### Other
+* dash.js is now the unmodified 4.7.4 release file (the earlier copy contained a few stray characters).
+
 ## 3.2.396 — pre-release: Auto resolution with per-site lock, slow-file playback, wrapped links (upgrades 3.2.395; same add-on ID, same name)
 
 Installs over 3.2.395, 3.1.394 and 3.1.0 and keeps your settings. **Pre-release:** not signed by Mozilla yet, see [Installing a Preview Build](https://github.com/molitar/host-imagus-bridge/wiki/Installing-a-Preview-Build).

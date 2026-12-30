@@ -933,6 +933,20 @@
    }catch(_){return false;}
   }
  /* RC386_VIDEO_DIAGNOSTICS_V1: reporting only. */
+/* 3.2.400: DOES THE CARD SAY IT IS A PREVIEW? A small label such as PREVIEW, TRAILER or SAMPLE on the card itself. The scan is then allowed to take a short clip, which without the label counts as an advert.
+ * The search stays inside the hovered card: it climbs only while the surrounding box still links to a single page, so a neighbour's label or a section heading is never read. */
+function hibPreviewBadge(el){
+ try{
+  const word=/^(?:preview|preview only|preview episode|trailer|teaser|sample|sneak peek)$/i;
+  const links=box=>new Set([...box.querySelectorAll('a[href]'),...(box.matches('a[href]')?[box]:[])].map(a=>a.href.split('#')[0])).size;
+  let box=el;
+  for(let i=0;i<3&&box.parentElement&&box.parentElement!==document.body&&links(box.parentElement)<=1;i++)box=box.parentElement;
+  for(const n of [box,...box.querySelectorAll('span,div,b,i,em,small,strong,label,p')]){
+   if(n.childElementCount===0&&word.test((n.textContent||'').trim()))return true;
+  }
+ }catch(_){}
+ return false;
+}
 const hibVideoDiag=(event,detail={})=>{
  try{
   browser.runtime.sendMessage({
@@ -1104,7 +1118,7 @@ const hibVideoDiag=(event,detail={})=>{
     }
     if(destination&&!direct){
      
-     try{result=await browser.runtime.sendMessage({type:'hib-rc259-probe-video',pageUrl:destination,knownSource:hibKnownSource.get(requestedEpisodeKey)||undefined});}
+     try{result=await browser.runtime.sendMessage({type:'hib-rc259-probe-video',pageUrl:destination,knownSource:hibKnownSource.get(requestedEpisodeKey)||undefined,previewCard:hibPreviewBadge(card.element)});}
      catch(e){error=String(e);}
     }
     // RC263: committed discovery survives pointer departure; only navigation/disconnection invalidates delivery.

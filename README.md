@@ -28,6 +28,14 @@ Three add-ons built to work together, for a better way to browse in Firefox:
 | **[Update Scanner Reborn](https://addons.mozilla.org/firefox/addon/update-scanner-reborn/)** | Watches the pages you choose and tells you when they change. It can hide, ignore or block the parts of a page you do not want (adverts, tickers, pop-ups). |
 | **Host Imagus Bridge (HIB)** | Opens full-size pictures and plays videos on the sites you add. Its own player plays MP4, HLS and DASH video that Firefox's built-in player cannot play on its own, with styled subtitles, resume and keyboard control. |
 
+## What's new in 3.2.406
+
+Details in the [CHANGELOG](CHANGELOG.md):
+
+* **DASH:** videos can be downloaded, and an HEVC stream that showed a black picture now plays.
+* **Resolution:** Auto picks your Preferred quality or the closest to it; red only when a better one is offered.
+* **Cards:** labelled preview clips can play, and Reddit text posts show their pictures.
+
 ## What's new in 3.2.396 (pre-release)
 
 Details in the [CHANGELOG](CHANGELOG.md):
@@ -174,7 +182,7 @@ Data collection: **none**.
 
 ## Source code
 
-Plain, readable JavaScript with no build step. Third-party code in the package: dash.js 4.7.4 (BSD-3-Clause), hls.js 1.7.3 (Apache-2.0), @jellyfin/libass-wasm 4.2.4 (official files), and the Figtree font (SIL OFL 1.1).
+HIB's own code is plain, readable JavaScript. Third-party code in the package: dash.js 4.7.4 (BSD-3-Clause), hls.js 1.7.3 (Apache-2.0), @jellyfin/libass-wasm 4.2.4, @hevcjs/core 1.5.0 (MIT, with HIB's changes to its worker), @audio/decode-dts (libdca, GPL-2.0-or-later), @audio/decode-eac3 (FFmpeg, LGPL-2.1-or-later) and the Figtree font (SIL OFL 1.1). The release's source package has a build script that recreates the add-on, including the HEVC worker.
 
 ## Original project
 

@@ -11386,8 +11386,34 @@
    while(p+n+2<=b.length){let len=0;for(let i=0;i<n;i++)len=len*256+b[p+i];const ty=(b[p+n]>>1)&63;if(ty===62&&p+n+len<=b.length){try{return hsRpuParse(b.subarray(p+n,p+n+len));}catch(_){return hsDv.last;}}p+=n+len;}
    return hsDv.last;
   }
+  /* 3.2.404 DASH: every media segment already is a fragment (moof + mdat), so one segment is one chunk. Only the video track comes here; the page feeds the sound itself. */
+  async function hsGet(job){
+   for(let a=0;;a++){
+    try{
+     const r=await fetch(job.url,{headers:job.range?{Range:'bytes='+job.range}:{},credentials:'include'});
+     if(r.ok)return new Uint8Array(await r.arrayBuffer());
+     if(a>=3)throw Error('HTTP '+r.status);
+    }catch(e){if(a>=3)throw e;}
+    await new Promise(z=>setTimeout(z,1000*2**a));
+   }
+  }
+  async function hsOpenDash(d){
+   hs.run++;hs.kind='dash';hs.vs=[];hs.as=[];hs.a=null;hs.xa=null;hs.pass=null;hs.seq=0;hs.indexInfo=null;
+   const init=await hsGet(d.init);
+   const f=createFile();let info=null;f.onReady=i=>{info=i;};f.onError=()=>{};
+   const ab=init.slice().buffer;ab.fileStart=0;f.appendBuffer(ab);
+   if(!info)throw Error('DASH_INIT_NOT_PARSED');
+   const vt=info.videoTracks[0];if(!vt)throw Error('DASH_NO_VIDEO_TRACK');
+   hs.init=init;hs.dsegs=d.segs;hs.chunks=d.segs.map(x=>({t0:x.t,t1:x.t+x.d}));
+   const last=hs.chunks[hs.chunks.length-1];hs.dur=last.t1;
+   const w=vt.video?vt.video.width:vt.track_width,h=vt.video?vt.video.height:vt.track_height;
+   hs.v={id:vt.id,ts:vt.timescale,codec:vt.codec,w,h};
+   /* the full codec name (hvc1.1.6.L120.90) is read from the file; manifests often say only "hvc1", which the browser cannot judge */
+   hs.pass={dvProfile:0,vCodec:vt.codec,vInit:init.slice(),aInit:null,aCodec:null};
+   return {duration:hs.dur,fps:d.fps||24,width:w,height:h,codec:vt.codec,audio:false,index:null,xaudio:null,audioSeen:null,pass:{dvProfile:0,codec:vt.codec,aCodec:null,vInit:hs.pass.vInit,aInit:null},chunks:hs.chunks.length,total:0,times:hs.chunks.map(c=>c.t0)};
+  }
   async function hsOpen(url){
-   hs.url=url;hs.run++;hs.vs=[];hs.as=[];hs.chunks=[];hs.seq=0;hs.kind='mp4';
+   hs.url=url;hs.run++;hs.vs=[];hs.as=[];hs.chunks=[];hs.seq=0;hs.kind='mp4';hs.xa=null;
    const f=createFile();let info=null;f.onReady=i=>{info=i;};f.onError=()=>{};
    let pos=0,startWant=0;const CH=1<<20;
    for(let guard=0;!info&&guard<200;guard++){
@@ -11629,6 +11655,10 @@
   async function hsRunChunks(from,count,run){
    for(let idx=from;idx<from+count&&idx<hs.chunks.length;idx++){
     if(run!==hs.run)return;
+    if(hs.passMode&&hs.kind==='dash'){
+     const seg=await hsGet(hs.dsegs[idx]);if(run!==hs.run)return;
+     self.postMessage({type:'hs_chunk',idx,t0:hs.chunks[idx].t0,t1:hs.chunks[idx].t1,h264:null,perf:null,pass:{v:seg.buffer,a:null},dv:null},[seg.buffer]);continue;
+    }
     if(hs.passMode&&hs.pass&&hs.kind==='mp4'&&!hs.audioOnly){
      const pf=await hsBuildPassFragment(idx);
      if(run!==hs.run)return;
@@ -11636,7 +11666,7 @@
      if(hs.xa&&hs.lastX){pm.x={codec:hs.xa.codec,sr:hs.xa.sr,ch:hs.xa.ch,pcm:hs.xa.pcm||null,packets:(hs.xa.pcm?hsMergePcm(hs.lastX):hs.lastX).map(p=>({ns:p.ns,data:p.data.buffer}))};for(const p of pm.x.packets)ptr.push(p.data);hs.lastX=null;}
      self.postMessage(pm,ptr);continue;
     }
-    const frag=hs.kind==='mkv'?await hsBuildFragmentMkv(idx):await hsBuildFragment(idx);
+    const frag=hs.kind==='dash'?await hsGet(hs.dsegs[idx]):hs.kind==='mkv'?await hsBuildFragmentMkv(idx):await hsBuildFragment(idx);
     if(run!==hs.run)return;
     if(hs.audioOnly){
      const am={type:'hs_chunk',idx,t0:hs.chunks[idx].t0,t1:hs.chunks[idx].t1,h264:null,perf:null};const atr=[];
@@ -11861,7 +11891,7 @@
    if(!m||typeof m.type!=='string'||m.type.slice(0,3)!=='hs_')return hsPrev(e);
    try{
     if(m.type==='hs_cache_res'){const f=hsCachePending.get(m.id);if(f){hsCachePending.delete(m.id);f(m.bytes||null);}return;}
-    if(m.type==='hs_open'){hs.audioOnly=!!m.audioOnly;hs.cacheOn=!!m.cache;hs.url=m.url;hs.total=0;const first=await hsFetch(0,4095);const info=(first[0]===0x1A&&first[1]===0x45&&first[2]===0xDF&&first[3]===0xA3)?await hsOpenMkv(first):await hsOpen(m.url);hs.initSent=false;try{const b=hs.init;if(b){for(let i=0;i+24<b.length;i++)if(b[i]===0x68&&b[i+1]===0x76&&b[i+2]===0x63&&b[i+3]===0x43){info.chroma=b[i+4+16]&3;info.bitDepth=(b[i+4+17]&7)+8;break;}}}catch(_){}self.postMessage({type:'hs_opened',info});}
+    if(m.type==='hs_open'){hs.audioOnly=!!m.audioOnly;hs.cacheOn=!!m.cache;hs.url=m.url;hs.total=0;const first=m.dash?null:await hsFetch(0,4095);const info=m.dash?await hsOpenDash(m.dash):(first[0]===0x1A&&first[1]===0x45&&first[2]===0xDF&&first[3]===0xA3)?await hsOpenMkv(first):await hsOpen(m.url);hs.initSent=false;try{const b=hs.init;if(b){for(let i=0;i+24<b.length;i++)if(b[i]===0x68&&b[i+1]===0x76&&b[i+2]===0x63&&b[i+3]===0x43){info.chroma=b[i+4+16]&3;info.bitDepth=(b[i+4+17]&7)+8;break;}}}catch(_){}self.postMessage({type:'hs_opened',info});}
     else if(m.type==='hs_prepare'){if(!transcoder)throw Error('not initialized');await transcoder.processInitSegment(hs.init);hs.initSent=false;self.postMessage({type:'hs_prepared'});}
     else if(m.type==='hs_run'){const run=++hs.run;const prev=hs.loop;   /* the transcoder is not re-entrant: a new run waits until the cancelled one has left it */
      hs.loop=(async()=>{try{await prev;}catch(_){}if(run!==hs.run)return;await hsRunChunks(m.from,m.count,run);})();await hs.loop;}

@@ -49,6 +49,7 @@
     if(a.sb.buffered.start(0)<cut-1){a.sb.remove(0,cut);trimmed=true;}
    }
    // chunks before the cut are gone: allow them to be fetched again after a seek back
+   if(trimmed&&dashADone&&dashA)for(let i=0;i<dashA.segs.length;i++){if(dashA.segs[i].t<cut)dashADone.delete(i);}
    if(trimmed&&done)for(let i=0;i<info.times.length;i++){if((info.times[i+1]??Infinity)<=cut)done.delete(i);}
   }catch(_){}
  }
@@ -64,6 +65,7 @@
  function pump(){
   if(closed||fatal||!info||!initDone)return;
   trimBehind(false);
+  void feedDashAudio();
   if(inFlight)return;
   const t=vid.currentTime;
   let i=chunkAt(t);
@@ -81,6 +83,30 @@
   }
   request(i);
  }
+ /* 3.2.404 DASH sound: its segments are appended to their own SourceBuffer as they are, a little ahead of the playhead */
+ let dashA=null,dashADone=null,dashABusy=false;
+ function attachDashAudio(){
+  if(!dashA||!ms||(aApp&&aApp.sb))return;
+  aApp=Appender('audio');aApp.attach(ms.addSourceBuffer('audio/mp4; codecs="'+dashA.codec+'"'));aApp.sb.mode='segments';
+  dashADone=new Set();
+  void dashGet(dashA.init).then(b=>{if(closed||!aApp)return;aApp.queue.unshift(b);dashADone.add('init');void aApp.drain();pump();}).catch(e=>{trace('HEVC_DASH_AUDIO_FAILED',{error:String(e)});});
+ }
+ async function dashGet(job){const r=await fetch(job.url,{headers:job.range?{Range:'bytes='+job.range}:{},credentials:'include'});if(!r.ok)throw new Error('HTTP '+r.status);return new Uint8Array(await r.arrayBuffer());}
+ async function feedDashAudio(){
+  if(dashABusy||!dashA||!aApp||!dashADone||!dashADone.has('init'))return;
+  dashABusy=true;
+  try{
+   const app=aApp,t=vid.currentTime;
+   for(let i=0;i<dashA.segs.length&&!closed&&app===aApp;i++){
+    const g=dashA.segs[i];
+    if(g.t+g.d<=t-1||dashADone.has(i))continue;
+    if(g.t>t+AHEAD)break;
+    const b=await dashGet(g);if(closed||app!==aApp)return;
+    dashADone.add(i);void app.add(b);
+   }
+  }catch(e){trace('HEVC_DASH_AUDIO_FAILED',{error:String(e)});}
+  finally{dashABusy=false;}
+ }
  function onChunk(m){
   if(m.idx!==undefined&&!m.partial)done.add(m.idx);   // a partial batch is not a finished fragment
   trace('HEVC_SOFT_CHUNK',{idx:m.idx,t0:Math.round(m.t0*100)/100,bytes:m.h264?m.h264.byteLength:(m.pass&&m.pass.v?m.pass.v.byteLength:0),pass:!!m.pass,decMs:m.perf&&m.perf.decodeMs,encMs:m.perf&&m.perf.encodeMs,frames:m.perf&&m.perf.frames,audioPackets:m.x?m.x.packets.length:0});
@@ -92,6 +118,7 @@
    if(!MediaSource.isTypeSupported(mime)){fatal=new Error('MSE_TYPE_UNSUPPORTED '+mime);return;}
    vApp.attach(ms.addSourceBuffer(mime));vApp.sb.mode='segments';
    vApp.queue.push(new Uint8Array(m.initSegment));
+   attachDashAudio();
    if(audioReady&&aApp&&!aApp.sb){aApp.attach(ms.addSourceBuffer('audio/mp4; codecs="opus"'));aApp.sb.mode='segments';if(aApp.pendingInit){aApp.queue.unshift(aApp.pendingInit);aApp.pendingInit=null;}void aApp.drain();}
   }
   if(m.h264)vApp.queue.push(new Uint8Array(m.h264));
@@ -108,7 +135,7 @@
  }
  async function start1(opts){
   stop();
-  closed=false;fatal=null;vid=opts.video;trace=opts.trace||(()=>{});done=new Set();ended=false;initDone=false;inFlight=false;audio=null;audioReady=false;aApp=null;vApp=Appender('video');
+  closed=false;fatal=null;dashA=(opts.dash&&opts.dash.audio)||null;dashADone=null;dashABusy=false;vid=opts.video;trace=opts.trace||(()=>{});done=new Set();ended=false;initDone=false;inFlight=false;audio=null;audioReady=false;aApp=null;vApp=Appender('video');
   worker=new Worker(browser.runtime.getURL('hevc_soft_worker.js'));
   worker.onmessage=e=>{
    const m=e.data||{};
@@ -118,7 +145,7 @@
    dispatch(m);
   };
   worker.onerror=e=>{fatal=new Error('WORKER '+(e&&e.message));dispatch({type:'error',message:fatal.message});};
-  let p=wait(['hs_opened']);worker.postMessage({type:'hs_open',url:opts.url});
+  let p=wait(['hs_opened']);worker.postMessage({type:'hs_open',url:opts.url,dash:opts.dash?opts.dash.video:null});
   try{info=(await p).info;}catch(e){throw new Error('NOT_HEVC (file could not be read as MP4 or MKV: '+(e&&e.message)+')');}   // not a file we can index: leave it to the player's normal error handling
   if(!/^(hvc1|hev1|dvh1|dvhe)/i.test(info.codec||''))throw new Error('NOT_HEVC '+info.codec);   // dvh1 / dvhe = Dolby Vision, an HEVC stream
   try{opts.onConfirmed&&opts.onConfirmed(info);}catch(_){}
@@ -155,6 +182,7 @@
     if(!aApp)aApp=Appender('audio');
     try{aApp.attach(ms.addSourceBuffer('audio/mp4; codecs="'+info.pass.aCodec+'"'));aApp.sb.mode='segments';aApp.passAudio=true;aApp.queue.push(new Uint8Array(info.pass.aInit));}catch(e){aApp=null;trace('HEVC_PASS_AUDIO_UNSUPPORTED',{error:String(e)});}
    }else if(aApp&&audioReady){aApp.attach(ms.addSourceBuffer('audio/mp4; codecs="opus"'));aApp.sb.mode='segments';if(aApp.pendingInit){aApp.queue.unshift(aApp.pendingInit);aApp.pendingInit=null;}void aApp.drain();}
+   attachDashAudio();
    void vApp.drain();if(aApp&&aApp.passAudio)void aApp.drain();
    worker.postMessage({type:'hs_pass',on:true});
    trace('HEVC_PASSTHROUGH_START',{codec:info.pass.codec});

@@ -782,6 +782,53 @@ async function hibFcTake(rawUrl,why){
 }
 function say2Fc(t){try{message.textContent=t;setTimeout(()=>{try{if(message.textContent===t)message.textContent='';}catch(_){}},7000);}catch(_){}}
 let rc355Info=null,rc355FallbackActive=false,rc355FallbackPending=false,rc355FallbackFrame=null,rc355Tried=false,rc355Failed=false;
+/* 3.2.404 DASH SOUND WITHOUT PICTURE: the browser's DASH player can leave an HEVC video track out (black screen, sound playing) - typically when the manifest names the codec only as "hvc1".
+ * HIB then feeds the segments itself through the HEVC path: the browser's own decoder first (with the full codec name), software decoding when that fails. Decided by what the player shows, never by site. */
+let hibDashBlack=null,hibDashBlackTried=false;
+function hibDashBlackTick(){
+ const f=frameStats();
+ if(!(engine==='dash'&&started&&dash&&!hibDashBlackTried&&!video.mediaKeys&&!video.paused&&!video.seeking&&video.readyState>=2&&!video.videoWidth&&!video.videoHeight&&!f.total)){hibDashBlack=null;return;}
+ if(hibDashBlack===null||video.currentTime<hibDashBlack){hibDashBlack=video.currentTime;return;}
+ if(video.currentTime-hibDashBlack<2)return;
+ hibDashBlackTried=true;void hibDashHevcFallback();
+}
+setInterval(hibDashBlackTick,1000);
+async function hibDashHevcFallback(){
+ const url=lastSource&&lastSource.url,instance=dash;
+ if(!url||!window.HibHevcSoft||!window.hibDashDownloadPlan)return;
+ let v,a,selection;
+ try{
+  const r=await fetch(url,{credentials:'include'});if(!r.ok)throw Error('manifest HTTP '+r.status);
+  const text=await r.text(),base=r.url||url;
+  const heights=[...new DOMParser().parseFromString(text,'application/xml').getElementsByTagName('Representation')].map(x=>Number(x.getAttribute('height'))).filter(h=>h>0);
+  if(!heights.length)return;                       // sound-only manifest: nothing is missing
+  const best=hibQualityChoose(heights.map(h=>({h})),hibQualityPref);
+  selection={video:{height:best.h,width:0,bitrate:0},audio:{}};
+  [v,a]=window.hibDashDownloadPlan(text,base,selection);
+  if(!/^(?:hvc1|hev1)/i.test(v.codec)){trace('DASH_BLACK_NOT_HEVC',{codec:v.codec});return;}
+  const timed=p=>p&&p.jobs[0].role==='init'&&p.jobs.slice(1).every(j=>Number.isFinite(j.t)&&j.d>0)&&Math.abs(p.jobs[1].t)<1;
+  if(!timed(v)||(a&&!timed(a)))throw Error('this manifest layout is not handled yet');
+ }catch(e){trace('DASH_HEVC_FALLBACK_UNAVAILABLE',{reason:String(e&&e.message||e)});message.textContent='This browser shows no picture for this DASH video. Use Download to watch the file.';return;}
+ if(dash!==instance||lastSource?.url!==url)return;
+ const resumeAt=video.currentTime;
+ trace('DASH_HEVC_FALLBACK',{codec:v.codec,segments:v.jobs.length-1,t:Math.round(resumeAt)});
+ message.textContent='No picture from the DASH player: opening the HEVC video directly...';
+ rc355FallbackActive=true;window.hibDashFallbackSelection=selection;clearGate();clearRecovery();
+ dash=null;try{instance.reset();}catch(_){}
+ try{document.getElementById('hibDashLevel')?.remove();}catch(_){}
+ const part=p=>p&&{codec:p.codec,fps:p.fps,init:p.jobs[0],segs:p.jobs.slice(1)};
+ try{
+  const got=await window.HibHevcSoft.start({url,video,resumeAt,trace,tryPassthrough:true,dash:{video:part(v),audio:part(a)}});
+  trace('DASH_HEVC_PLAYING',{mode:got.mode,w:got.width,h:got.height});
+  message.textContent=got.mode==='pass'?'':'Decoding HEVC in software';
+  setTimeout(()=>{if(message.textContent==='Decoding HEVC in software')message.textContent='';},6000);
+  status('PLAYING');void playSafely();
+ }catch(e){
+  try{window.HibHevcSoft.stop();}catch(_){}
+  trace('DASH_HEVC_FALLBACK_FAILED',{reason:String(e&&e.message||e)});
+  message.textContent='The HEVC picture could not be decoded here. Use Download to watch the file.';
+ }
+}
 async function rc355TryHevcFallback(){
  if(rc355FallbackActive||rc355FallbackPending||engine!=='html5'||!lastSource?.url||!window.HibHevcSoft)return false;
  let url;try{url=new URL(lastSource.url);}catch(_){return false;}
@@ -1924,13 +1971,23 @@ const HIB_Q_ALLOWED=new Set(['highest','auto','2160','1440','1080','720','480','
 let hibQualityHost='',hibQualityPref='highest',hibQualityGlobal='highest',hibQualitySite='';
 function hibQualityHostFor(url){try{return new URL(url).hostname.toLowerCase().replace(/^www\./,'');}catch(_){return '';}}
 function hibQualityCanonical(height){const n=Math.round(Number(height));return Number.isInteger(n)&&n>=144&&n<=4320?String(n):'highest';}
+/* 3.2.401: the height a list entry stands for, and whether the red ring is due. */
+function hibResHeight(label){const t=String(label||''),m=t.match(/(\d{3,4})\s*p/i);return m?Number(m[1]):/\b4k\b/i.test(t)?2160:/\b2k\b/i.test(t)?1440:0;}
+function hibResRed(playing,offered,preferred){
+ const list=(offered||[]).filter(n=>n>0);
+ if(!(playing>0)||!list.length)return false;
+ const best=Math.max(...list),want=/^\d{3,4}$/.test(String(preferred))?Number(preferred):best;
+ return playing<want&&best>=want;
+}
 function hibQualityChoose(entries,preference){
  if(!entries.length)return null;
  const ranked=entries.filter(x=>Number(x.h)>0).sort((a,b)=>b.h-a.h||Number(b.b||0)-Number(a.b||0));
  if(!ranked.length)return null;
  if(!/^[0-9]{3,4}$/.test(preference))return ranked[0];
- const maximum=Number(preference);
- return ranked.find(x=>x.h<=maximum)||ranked[ranked.length-1];
+ /* 3.2.403 (user's rule): Auto opens the Preferred quality when the video has it; otherwise the one CLOSEST to it, and of two equally close the higher one (preferred 1080, offered 1440 / 720 -> 1440).
+  * Before, it took the highest one not above the preference. */
+ const want=Number(preference);
+ return ranked.slice().sort((a,b)=>Math.abs(a.h-want)-Math.abs(b.h-want)||b.h-a.h||Number(b.b||0)-Number(a.b||0))[0];
 }
 async function hibQualityLoad(dest){
  hibQualityHost=hibQualityHostFor(dest);
@@ -1945,6 +2002,13 @@ async function hibQualityLoad(dest){
  }catch(_){hibQualityPref=hibQualityGlobal='highest';hibQualitySite='';}
  trace('SITE_QUALITY_LOADED',{host:hibQualityHost,quality:hibQualityPref,from:hibQualitySite?'site pick':'auto (global)',global:hibQualityGlobal});
 }
+/* 3.2.402: a Preferred quality (or site pick) changed while this player is open is taken over at once; before, the value read when the player opened was used until it was closed. */
+try{browser.storage.onChanged.addListener((c,area)=>{
+ if(area!=='local')return;
+ if(c[HIB_Q_GLOBAL]){const g=c[HIB_Q_GLOBAL].newValue;hibQualityGlobal=HIB_Q_ALLOWED.has(g)?g:'highest';}
+ if(c[HIB_Q_SITES]&&hibQualityHost){const v=(c[HIB_Q_SITES].newValue||{})[hibQualityHost];hibQualitySite=HIB_Q_ALLOWED.has(v)&&v!=='auto'?v:'';}
+ if(c[HIB_Q_GLOBAL]||c[HIB_Q_SITES])hibQualityPref=hibQualitySite||hibQualityGlobal;
+});}catch(_){}
 function hibQualitySave(choice){
  if(!HIB_Q_ALLOWED.has(choice)||!hibQualityHost)return;
  const reset=choice==='auto';
@@ -2197,7 +2261,7 @@ window.addEventListener('message',e=>{const d=e.data;if(e.source!==parent||!d||d
  *   - direct video (MP4/WEBM): the file as it is
  *   - HLS: the segments of the chosen quality are fetched in order (AES-128 decrypted) and written into one .ts (or .mp4 when the stream uses
  *          fMP4 segments) file; a separate sound playlist becomes a second file
- *   - DASH: not supported yet (the button says so)
+  *   - DASH: clear static single-period streams, downloaded as selected video/audio tracks
  * The player page does the fetching, so the same Referer handling as playback applies. */
 (()=>{
  const KEY='hibDownloadEnabled';
@@ -2217,13 +2281,15 @@ window.addEventListener('message',e=>{const d=e.data;if(e.source!==parent||!d||d
   +'<circle cx="12" cy="12" r="10.5" fill="rgba(255,255,255,.16)" stroke="#fff" stroke-width="1.4"/><path id="hibDlFill" d="" fill="#4f9dff"/>'
   +'<path id="hibDlMark" d="" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
  btn.insertAdjacentElement('afterend',pie);
+ /* 3.2.398: clicking the tick brings the download button back (a second copy is then a deliberate choice) */
+ let pieDone=false;pie.addEventListener('click',e=>{e.stopPropagation();if(!pieDone)return;pieDone=false;pie.style.cursor='';pieShow(false);});
  /* the pie TAKES THE PLACE of the download icon while a file is being saved (as in a browser's download button) and gives it back afterwards */
  const pieShow=on=>{if(on){pie.style.display='inline-flex';btn.style.display='none';}else{pie.style.display='none';btn.style.display='';}};
  const pieFill=pie.querySelector('#hibDlFill'),pieMark=pie.querySelector('#hibDlMark');let pieHide=0,pieLast=0;
  const cardBtn=()=>document.querySelector('#hibUnsupported .hu-save');
  const sector=f=>{const a=Math.max(0.005,Math.min(1,f));if(a>=0.999)return 'M12 1.5a10.5 10.5 0 1 1 0 21a10.5 10.5 0 1 1 0-21z';const t=a*2*Math.PI,x=12+10.5*Math.sin(t),y=12-10.5*Math.cos(t);return 'M12 12L12 1.5A10.5 10.5 0 '+(a>0.5?1:0)+' 1 '+x.toFixed(2)+' '+y.toFixed(2)+'Z';};
  function pieSet(f,tip){   // f: 0..1, or null = size unknown
-  clearTimeout(pieHide);pieShow(true);pieMark.setAttribute('d','');pieFill.removeAttribute('class');pieFill.setAttribute('fill','#4f9dff');
+  clearTimeout(pieHide);pieDone=false;pie.style.cursor='';pieShow(true);pieMark.setAttribute('d','');pieFill.removeAttribute('class');pieFill.setAttribute('fill','#4f9dff');
   if(f==null){pieFill.setAttribute('d',sector(0.25));pieFill.setAttribute('class','hibSpin');}else pieFill.setAttribute('d',sector(f));
   pie.title=tip||'';pie.setAttribute('aria-label',tip||'Download progress');
   const cb=cardBtn();if(cb){cb.textContent=f==null?'Saving…':'Saving… '+Math.round(f*100)+'%';cb.disabled=true;}
@@ -2232,9 +2298,11 @@ window.addEventListener('message',e=>{const d=e.data;if(e.source!==parent||!d||d
   clearTimeout(pieHide);pieShow(true);pieFill.removeAttribute('class');
   if(ok){pieFill.setAttribute('d',sector(1));pieFill.setAttribute('fill','#2e9d57');pieMark.setAttribute('d','M7 12.5l3.2 3.2L17 8.8');}
   else{pieFill.setAttribute('d',sector(1));pieFill.setAttribute('fill','#c93a3a');pieMark.setAttribute('d','M12 6.5v7M12 17.2v.3');}
-  pie.title=tip||'';pie.setAttribute('aria-label',tip||'');
+  pieDone=!!ok;pie.style.cursor=ok?'pointer':'';
+  const full=ok?'Already downloaded. '+(tip||'')+' (Click to show the download button again.)':(tip||'');
+  pie.title=full;pie.setAttribute('aria-label',full);
   const cb=cardBtn();if(cb){cb.textContent=ok?'Saved \u2713':'Save video';cb.disabled=false;}
-  pieHide=setTimeout(()=>pieShow(false),ok?5000:8000);
+  if(!ok)pieHide=setTimeout(()=>pieShow(false),8000);   /* 3.2.398: the tick stays for as long as the player is open, so the same video is not saved twice by mistake; only the red failure mark goes away */
  }
  const mb=n=>(n/1048576).toFixed(n>=1e8?0:1);
  const show=async()=>{try{const d=await browser.storage.local.get(KEY);btn.hidden=d[KEY]!==true;}catch(_){btn.hidden=true;}};
@@ -2245,8 +2313,8 @@ window.addEventListener('message',e=>{const d=e.data;if(e.source!==parent||!d||d
  const noDownloadReason=()=>{
   const src=window.hibCompanionOrig||(lastSource&&lastSource.url);
   if(!src)return 'nothing is playing yet';
-  if(engine==='dash')return 'DASH streams cannot be downloaded yet';
-  if(engine!=='hls'&&engine!=='html5')return 'this stream type cannot be downloaded';
+   if(engine==='dash'&&!/^https?:\/\//i.test(String(src)))return 'DASH requires a web manifest address';
+   if(engine!=='hls'&&engine!=='html5'&&engine!=='dash')return 'this stream type cannot be downloaded';
   if(/^(?:blob|data|mediasource):/i.test(String(src)))return 'this stream cannot be downloaded';
   return '';
  };
@@ -2255,7 +2323,7 @@ window.addEventListener('message',e=>{const d=e.data;if(e.source!==parent||!d||d
   const why=noDownloadReason();
   btn.disabled=!!why;
   btn.style.opacity=why?'.35':'';btn.style.filter=why?'grayscale(1)':'';btn.style.cursor=why?'not-allowed':'';
-  const t=why?'Download not available: '+why:'Download video and subtitles (one .mkv through the FFmpeg companion when it is on, otherwise separate files)';
+  const t=why?'Download not available: '+why:engine==='dash'?'Download clear on-demand DASH at the selected quality (one MKV with FFmpeg, otherwise separate tracks)':'Download video and subtitles (one .mkv through the FFmpeg companion when it is on, otherwise separate files)';
   if(btn.title!==t){btn.title=t;btn.setAttribute('aria-label',t);}
  };
  setInterval(syncState,500);syncState();
@@ -2378,7 +2446,237 @@ window.addEventListener('message',e=>{const d=e.data;if(e.source!==parent||!d||d
   }
  }
 
- /* ---- HLS ---- */
+ /* HIB 3.2.403 DASH download: static, clear, single-period MPDs only.
+  * Build plans for the current video/audio representations; never save an MPD as media.
+  * Playback is not changed. The existing local-file FFmpeg mux handles the optional MKV. */
+ function hibDashDownloadSelection(){
+  const read=(kind)=>{
+   let track=null,level=null;
+   try{track=dash.getCurrentTrackFor(kind)||null;}catch(_){}
+   try{const q=dash.getQualityFor(kind);level=(dash.getBitrateInfoListFor(kind)||[]).find(x=>x.qualityIndex===q)||null;}catch(_){}
+   return {id:track?.id??null,index:track?.index??null,lang:track?.lang||'',height:Number(level?.height)||0,width:Number(level?.width)||0,bitrate:Number(level?.bitrate)||0};
+  };
+  const selection={video:read('video'),audio:read('audio')};
+  const chosen=document.getElementById('hibDashLevel')?.value;
+  if(Number(chosen)>0&&Number(chosen)!==selection.video.height){
+   selection.video.height=Number(chosen);selection.video.width=0;selection.video.bitrate=0;
+  }
+  return selection;
+ }
+ function hibDashDownloadPlan(text,manifestURL,selection){
+  const fail=m=>{throw Error('DASH: '+m);};
+  if(/<!DOCTYPE|<!ENTITY/i.test(text))fail('unsupported XML declaration');
+  const doc=new DOMParser().parseFromString(text,'application/xml');
+  const root=doc.documentElement;
+  if(root?.localName!=='MPD'||doc.getElementsByTagName('parsererror').length)fail('invalid media manifest');
+  const all=n=>Array.from(n.children||[]);
+  const children=(n,name)=>all(n).filter(x=>x.localName===name);
+  const child=(n,name)=>children(n,name)[0]||null;
+  if(Array.from(root.getElementsByTagName('*')).some(n=>['ContentProtection','SegmentEncryption','CryptoPeriod'].includes(n.localName)))fail('protected/encrypted streams are not supported');
+  if(root.getAttribute('type')==='dynamic')fail('live streams are not supported');
+  if(Array.from(root.getElementsByTagName('*')).some(n=>Array.from(n.attributes||[]).some(a=>a.namespaceURI==='http://www.w3.org/1999/xlink')))fail('external manifest elements are not supported');
+  const periods=children(root,'Period');
+  if(periods.length!==1)fail('only single-period on-demand streams are supported');
+  const period=periods[0];
+  const secs=s=>{
+   const m=/^P(?:(\d+(?:\.\d+)?)D)?(?:T(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?)?$/.exec(s||'');
+   return m?(Number(m[1]||0)*86400+Number(m[2]||0)*3600+Number(m[3]||0)*60+Number(m[4]||0)):NaN;
+  };
+  const periodStart=secs(period.getAttribute('start')||'PT0S');
+  const duration=secs(period.getAttribute('duration'))||(secs(root.getAttribute('mediaPresentationDuration'))-periodStart);
+  const attr=(nodes,name)=>{for(let i=nodes.length-1;i>=0;i--)if(nodes[i]?.hasAttribute(name))return nodes[i].getAttribute(name);return null;};
+  const int=(v,d,min=0)=>{if(v==null||v==='')return d;const n=Number(v);if(!Number.isSafeInteger(n)||n<min)fail('invalid segment numbering');return n;};
+  const urlFor=(value,base)=>{let u;try{u=new URL(value,base);}catch(_){fail('invalid segment URL');}if(!/^https?:$/.test(u.protocol)||u.username||u.password)fail('unsupported segment URL');return u.href;};
+  const baseFor=nodes=>{let u=manifestURL;for(const n of nodes){const b=child(n,'BaseURL');if(b?.textContent.trim())u=urlFor(b.textContent.trim(),u);}return u;};
+  const kindOf=(a,r)=>{
+   const k=attr([a,r],'contentType')||attr([a,r],'mimeType')?.split('/')[0];
+   if(k)return k;
+   const codec=attr([a,r],'codecs')||'';
+   return /^(?:avc|hev|hvc|vp0?[89]|av01|dvhe|dvh1)/i.test(codec)?'video':/^(?:mp4a|opus|vorbis|ac-3|ec-3|flac)/i.test(codec)?'audio':'other';
+  };
+  const sets=children(period,'AdaptationSet');
+  const pick=kind=>{
+   const req=selection[kind]||{};
+   let groups=sets.map((a,index)=>({a,index,reps:children(a,'Representation').filter(r=>kindOf(a,r)===kind)})).filter(g=>g.reps.length);
+   if(!groups.length)return null;
+   if(groups.length>1){
+    const exact=req.id==null?[]:groups.filter(g=>g.a.getAttribute('id')===String(req.id));
+    const byIndex=Number.isInteger(req.index)?groups.filter(g=>g.index===req.index):[];
+    const byLang=req.lang?groups.filter(g=>g.a.getAttribute('lang')===req.lang):[];
+    if(exact.length===1)groups=exact;
+    else if(byIndex.length===1&&(!req.lang||!byIndex[0].a.hasAttribute('lang')||byIndex[0].a.getAttribute('lang')===req.lang))groups=byIndex;
+    else if(byLang.length===1)groups=byLang;
+    else fail('could not identify the selected '+kind+' track');
+   }
+   const g=groups[0], a=g.a;
+   let reps=g.reps;
+   const matches=(r,key,n)=>Number(attr([a,r],key))===n;
+   if(kind==='video'&&req.height>0){reps=reps.filter(r=>matches(r,'height',req.height));if(!reps.length)fail('selected video height is unavailable in the manifest');}
+   if(req.width>0){const byWidth=reps.filter(r=>matches(r,'width',req.width));if(byWidth.length)reps=byWidth;}
+   if(req.bitrate>0){const byRate=reps.filter(r=>matches(r,'bandwidth',req.bitrate));if(byRate.length)reps=byRate;else if(reps.length>1)fail('could not match the selected '+kind+' bitrate');}
+   if(reps.length>1){
+    if(kind==='video'&&req.height>0&&!req.bitrate)reps=[...reps].sort((a,b)=>Number(b.getAttribute('bandwidth'))-Number(a.getAttribute('bandwidth'))).slice(0,1);
+    else fail('could not identify the selected '+kind+' representation');
+   }
+   const r=reps[0],nodes=[root,period,a,r],base=baseFor(nodes);
+   const mime=(attr([a,r],'mimeType')||'').toLowerCase();
+   const codec=(attr([a,r],'codecs')||'').toLowerCase();
+   const webm=mime.endsWith('/webm')||(!mime&&/^(?:vp[89]|vp0[89]|opus|vorbis)/.test(codec));
+   if(mime&&!/^(?:video|audio)\/(?:mp4|webm)$/.test(mime))fail('unsupported '+kind+' container '+mime);
+   const ext=webm?'webm':kind==='audio'?'m4a':'mp4';
+   const jobs=[];
+   const add=(value,range,role,t,d)=>{
+    if(jobs.length>=50000)fail('too many segments');
+    if(range!=null&&!/^\d+-\d+$/.test(range))fail('invalid byte range');
+    if(range){const [a,b]=range.split('-').map(Number);if(!Number.isSafeInteger(a)||!Number.isSafeInteger(b)||b<a)fail('invalid byte range');}
+    jobs.push({url:urlFor(value||base,base),range:range||null,role,t,d});
+   };
+   const hasConcreteBase=base!==manifestURL&&!new URL(base).pathname.endsWith('/');
+   const addressTypes=['SegmentTemplate','SegmentList','SegmentBase'];
+   let type=null;
+   for(const n of [...nodes].reverse()){
+    const found=addressTypes.filter(t=>child(n,t));
+    if(found.length>1)fail('ambiguous segment addressing');
+    if(found.length){type=found[0];break;}
+   }
+   const config=type?nodes.map(n=>child(n,type)).filter(Boolean):[];
+   const configChild=name=>{for(const n of [...config].reverse()){const v=child(n,name);if(v)return v;}return null;};
+   if(type==='SegmentTemplate'){
+    const media=attr(config,'media'),initialization=attr(config,'initialization');
+    if(!media||!initialization)fail('missing segment or initialization template');
+    const scale=int(attr(config,'timescale'),1,1),offset=int(attr(config,'presentationTimeOffset'),0),start=int(attr(config,'startNumber'),1),end=int(attr(config,'endNumber'),null);
+    const id=r.getAttribute('id'),bandwidth=attr([a,r],'bandwidth');
+    const expand=(template,num,time)=>{
+     const value=template.replace(/\$\$|\$(RepresentationID|Number|Bandwidth|Time)(?:%0(\d+)d)?\$/g,(m,k,p)=>{
+      if(m==='$$')return '\u0000';
+      const raw={RepresentationID:id,Number:num,Bandwidth:bandwidth,Time:time}[k];
+      if(raw==null||raw==='')fail('missing template value '+k);
+      if(p&&Number(p)>20)fail('invalid template padding');
+      return p?String(raw).padStart(Number(p),'0'):String(raw);
+     });
+     if(value.includes('$'))fail('unsupported segment template');
+     return value.replace(/\u0000/g,'$');
+    };
+    add(expand(initialization,start,offset),null,'init');
+    const timeline=configChild('SegmentTimeline');
+    let num=start;
+    const emit=(time,d)=>{if(end!=null&&num>end)return;add(expand(media,num++,time),null,'media',(time-offset)/scale,d/scale);};
+    if(timeline){
+     const entries=children(timeline,'S');let time=0;
+     for(let i=0;i<entries.length;i++){
+      const e=entries[i],t=int(e.getAttribute('t'),null),d=int(e.getAttribute('d'),null,1);
+      if(!d)fail('missing timeline duration');
+      if(t!=null)time=t;
+      let repeat=int(e.getAttribute('r'),0,-1);
+      if(repeat===-1){
+       const next=int(entries[i+1]?.getAttribute('t'),null);
+       const limit=next??(Number.isFinite(duration)&&duration>0?offset+duration*scale:NaN);
+       if(!Number.isFinite(limit)||limit<=time)fail('unbounded segment timeline');
+       repeat=Math.ceil((limit-time)/d)-1;
+      }
+      if(repeat>=50000)fail('too many segments');
+      for(let j=0;j<=repeat;j++){if(end!=null&&num>end)break;emit(time,d);time+=d;}
+     }
+    }else{
+     const d=int(attr(config,'duration'),null,1);
+     if(!d)fail('missing segment duration');
+     if(offset)fail('duration-only templates with a presentation offset are unsupported');
+     const count=end!=null?end-start+1:Math.ceil(duration*scale/d);
+     if(!Number.isSafeInteger(count)||count<=0||count>=50000)fail('invalid or unbounded segment count');
+     for(let i=0;i<count;i++)emit(i*d,d);
+    }
+   }else if(type==='SegmentList'){
+    const init=configChild('Initialization');
+    if(!init)fail('missing segment initialization');
+    if(!init.getAttribute('sourceURL')&&!hasConcreteBase)fail('missing initialization URL');
+    add(init.getAttribute('sourceURL'),init.getAttribute('range'),'init');
+    let list=[];
+    for(const n of [...config].reverse()){list=children(n,'SegmentURL');if(list.length)break;}
+    for(const seg of list){
+     if(!seg.getAttribute('media')&&!hasConcreteBase)fail('missing segment URL');
+     add(seg.getAttribute('media'),seg.getAttribute('mediaRange'),'media');
+    }
+   }else{
+    const init=configChild('Initialization');
+    if(init?.getAttribute('sourceURL')&&urlFor(init.getAttribute('sourceURL'),base)!==base)fail('external single-file initialization is unsupported');
+    if(!hasConcreteBase||(!child(a,'BaseURL')&&!child(r,'BaseURL')))fail('missing single-file media URL');
+    add(base,null,'whole');
+   }
+   if(!jobs.some(j=>j.role!=='init'))fail('no media segments');
+   return {kind,ext,codec,fps:(x=>{const m=String(x||'').split('/');return Number(m[0])/Number(m[1]||1)||0;})(attr([a,r],'frameRate')),mime:webm?kind+'/webm':kind+'/mp4',jobs,height:Number(attr([a,r],'height'))||0,bitrate:Number(attr([a,r],'bandwidth'))||0};
+  };
+  const v=pick('video'),a=pick('audio');
+  if(!v)fail('no downloadable video track');
+  return a?[v,a]:[v];
+ }
+ window.hibDashDownloadPlan=hibDashDownloadPlan;
+  async function hibDashResponse(url,range){
+  for(let attempt=0;;attempt++){
+   const wait=hibDlCalmUntil-Date.now();if(wait>0)await new Promise(r=>setTimeout(r,wait));
+   let res;
+   try{res=await fetch(url,{credentials:'include',headers:range?{Range:'bytes='+range}:{}});}
+   catch(e){if(attempt<3){await new Promise(r=>setTimeout(r,1500*2**attempt));continue;}throw e;}
+   if((res.status===429||res.status===503)&&attempt<6){
+    const delay=Number(res.headers.get('Retry-After'));
+    hibDlCalmUntil=Date.now()+(delay>0&&delay<120?delay*1000:Math.min(30000,1500*2**attempt));hibDlSlow=true;
+    try{await res.body?.cancel();}catch(_){}continue;
+   }
+   /* 3.2.405: a passing server error is asked again, like a dropped connection */
+   if([408,500,502,504].includes(res.status)&&attempt<3){try{await res.body?.cancel();}catch(_){}await new Promise(r=>setTimeout(r,1500*2**attempt));continue;}
+   if(!res.ok)throw Error('DASH HTTP '+res.status);
+   if(range){
+    const m=/^bytes (\d+)-(\d+)\/(?:\d+|\*)$/i.exec(res.headers.get('Content-Range')||'');
+    const [first,last]=range.split('-').map(Number);
+    if(res.status!==206||!m||Number(m[1])!==first||Number(m[2])!==last){try{await res.body?.cancel();}catch(_){}throw Error('DASH server did not honor the byte range');}
+   }else if(res.status!==200){try{await res.body?.cancel();}catch(_){}throw Error('DASH response was incomplete');}
+   return res;
+  }
+ }
+ /* 3.2.405: a connection that drops while a piece is arriving fetches that piece again (4 tries); before, it ended the whole download. */
+ async function hibDashPiece(job){
+  for(let attempt=0;;attempt++){
+   const r=await hibDashResponse(job.url,job.range);
+   if(/(?:text\/|html|xml|json)/i.test(r.headers.get('Content-Type')||'')){try{await r.body?.cancel();}catch(_){}throw Error('DASH segment returned a non-media response');}
+   let b=null,why=null;
+   try{b=await r.arrayBuffer();}catch(e){why=e;}
+   if(b){
+    if(!b.byteLength)why=Error('DASH segment was empty');
+    else if(job.range){const [a,z]=job.range.split('-').map(Number);if(b.byteLength!==z-a+1)why=Error('DASH byte range was truncated');}
+   }
+   if(!why)return b;
+   if(attempt>=3)throw why;
+   await new Promise(z=>setTimeout(z,1500*2**attempt));
+  }
+ }
+ async function hibDashTrack(plan,onProgress){
+  const parts=new Array(plan.jobs.length);let next=0,done=0,bytes=0,failed=null;
+  const worker=async n=>{
+   while(!failed&&next<plan.jobs.length){
+    if(n&&hibDlSlow)return;
+    const i=next++,job=plan.jobs[i];
+    try{
+     const b=await hibDashPiece(job);
+     const h=new Uint8Array(b,0,Math.min(16,b.byteLength));
+     const ascii=String.fromCharCode(...h);
+     if(/^\s*(?:<|\{|\[)/.test(ascii))throw Error('DASH segment was not media');
+     if(i===0){
+      const valid=plan.ext==='webm'?h[0]===0x1a&&h[1]===0x45&&h[2]===0xdf&&h[3]===0xa3:/^(?:ftyp|moov|styp|free|wide)$/.test(ascii.slice(4,8));
+      if(!valid)throw Error('DASH initialization is not a recognized media container');
+      // Defense in depth: reject common encrypted MP4 sample entries and protection boxes; never obtain keys.
+      if(job.role==='init'&&plan.ext!=='webm'&&/(?:pssh|encv|enca|sinf)/.test(new TextDecoder('latin1').decode(new Uint8Array(b,0,Math.min(b.byteLength,2097152)))))throw Error('DASH protected media is not supported');
+     }else if(plan.ext!=='webm'&&!/^(?:styp|moof|sidx|emsg|prft|free|skip|mdat|uuid|ssix|pdin)$/.test(ascii.slice(4,8)))throw Error('DASH segment is not a recognized MP4 fragment');
+     parts[i]=b;bytes+=b.byteLength;done++;
+     onProgress((plan.kind==='video'?'Video':'Audio')+': '+Math.round(done/parts.length*100)+'% ('+done+'/'+parts.length+' segments, '+mb(bytes)+' MB)',done/parts.length);
+    }catch(e){failed=e;}
+   }
+  };
+  await Promise.all([worker(0),worker(1),worker(2)]);
+  if(failed)throw failed;
+  if(done!==parts.length)throw Error('DASH track is incomplete');
+  return new Blob(parts,{type:plan.mime});
+ }
+
+  /* ---- HLS ---- */
  function attr(line,name){const m=new RegExp('(?:^|[:,])'+name+'=("([^"]*)"|[^,]*)','i').exec(line);return m?(m[2]!==undefined?m[2]:m[1]):null;}
  async function resolvePlaylist(url){
   let text=await get(url,'text'),base=url;
@@ -2541,7 +2839,7 @@ window.addEventListener('message',e=>{const d=e.data;if(e.source!==parent||!d||d
     if(s.state==='cancelled'){say('Download cancelled');pieEnd(false,'Download cancelled');return 'done';}
     return {err:'FFmpeg could not save it: '+String(s.error||'unknown error').slice(0,300),ran:true};
    }
-  }finally{fcJob=null;pie.style.cursor='';}
+  }finally{fcJob=null;pie.style.cursor=pieDone?'pointer':'';}
  }
 
  async function run(){
@@ -2554,7 +2852,8 @@ window.addEventListener('message',e=>{const d=e.data;if(e.source!==parent||!d||d
    const src=window.hibCompanionOrig||(lastSource&&lastSource.url);
    const eng=window.hibCompanionOrig?'html5':engine;   // while the companion converts the video, Download saves the original file
    if(!src)throw Error('Nothing is playing yet');
-   if(eng==='dash')throw Error('Download is not available for DASH streams yet');
+    if(eng==='dash'&&video.mediaKeys)throw Error('DASH protected media is not supported');
+    const dashSelection=eng==='dash'?(window.hibDashFallbackSelection||hibDashDownloadSelection()):null;
    let base=dlFileName(await pageTitle(),hibPageDest)||fileBase(src)||'video';
    { const site=hibPlayerSite||(/^\s*([a-z0-9.-]+\.[a-z]{2,})\s*[•·|]/i.exec(hibPlayerTitle)||[])[1]||'';
      const tag=(site&&siteTag('https://'+site.replace(/^[a-z]+:\/\//i,'').split('/')[0]))||siteTag(hibPageDest),suffix=tag?' ['+tag+']':'';
@@ -2565,8 +2864,29 @@ window.addEventListener('message',e=>{const d=e.data;if(e.source!==parent||!d||d
    const picked=await pickSubs(subCandidates());
    if(picked===null){say('Download cancelled');return;}
    pieSet(0,'Starting the download…');
-   const fc=await viaCompanion(src,eng,base,picked,notes);
-   if(fc==='done')return;
+    if(eng==='dash'){
+     hibDlSlow=false;hibDlCalmUntil=0;
+     say('DASH: reading media manifest…');
+     const manifest=await hibDashResponse(src,null);
+     const plans=hibDashDownloadPlan(await manifest.text(),manifest.url||src,dashSelection);
+     fileCount=plans.length;
+     const local={video:'',audio:''};
+     // Complete each selected track before saving it. The companion joins these same files.
+     for(const plan of plans){
+      const media=await hibDashTrack(plan,(t,f)=>{say(t);prog(f,t);});
+      const name=base+(plan.kind==='audio'?'.audio':'')+'.'+plan.ext;
+      pieSet(overall(1),'Saving '+plan.kind+' to your Downloads folder…');
+      local[plan.kind]=await save(media,name);saved.push(name);fileIdx++;
+     }
+     let companionOn=false;try{companionOn=(await browser.storage.local.get('hibFfmpegCompanionEnabled')).hibFfmpegCompanionEnabled===true;}catch(_){}
+     if(companionOn){
+      const joined=await viaCompanion(src,eng,base,picked,notes,local);
+      if(joined==='done')return;
+      notes.push(joined.err);say(joined.err+' - the separate DASH tracks are kept');
+     }
+    }else{
+    const fc=await viaCompanion(src,eng,base,picked,notes);
+    if(fc==='done')return;
    notes.push(fc.err);
    const muxAfter=!!fc.ran;   /* the companion is there but the host refused FFmpeg: the browser fetches the pieces, then the companion joins them with the subtitles into the .mkv */
    const local={video:'',audio:''};
@@ -2595,9 +2915,10 @@ window.addEventListener('message',e=>{const d=e.data;if(e.source!==parent||!d||d
    if(muxAfter&&local.video){
     const j=await viaCompanion(src,eng,base,picked,notes,local);
     if(j==='done')return;
-    notes.push(j.err);say(j.err+' - the separate files are kept');
-   }
-   /* 3.1.387: the subtitles the user chose in the list (before: only the language being watched) */
+     notes.push(j.err);say(j.err+' - the separate files are kept');
+    }
+    } // DASH has its own track download and optional local-file mux above.
+    /* 3.1.387: the subtitles the user chose in the list (before: only the language being watched) */
    const used=new Set();
    for(const t of picked){
     try{
@@ -2638,13 +2959,18 @@ window.addEventListener('message',e=>{if(e.source===parent&&e.data&&e.data.bridg
    if(listed&&!window.__hibResWasListed){window.__hibBarPinnedUntil=Date.now()+7000;try{window.dispatchEvent(new Event('hib-bar-pin'));}catch(_){}}   /* 3.1.123 (from 3.1.66): show the bar for 7 s so a new list is seen without moving the mouse */
    window.__hibResWasListed=listed;
    const r=hibResText();
-   /* HIB395_AUTO_GLOW: in Auto the list shows the resolution being played with a glow; a
-    * resolution the user locked for the site shows plainly (no glow). */
-   /* user rule: Auto = no glow (most sites); a locked resolution glows red so it is noticed and can be reset to Auto */
-   const glowOn=!hibQualitySite,glow=e=>{e.style.boxShadow=glowOn?'':'0 0 6px 2px rgba(255,60,60,.85)';e.style.borderColor=glowOn?'#555':'#f55';e.title=glowOn?'Auto: closest to Preferred quality ('+hibQualityGlobal+')':(()=>{const L=/^\d+$/.test(hibQualitySite)?hibQualitySite+'p':hibQualitySite;return 'Locked to '+L+(r&&/^\d+$/.test(hibQualitySite)&&parseInt(r.text,10)!==Number(hibQualitySite)?', playing '+r.text+' (this video has no '+L+')':'')+' - pick Auto to unlock';})();};
+   /* 3.2.401 (user's rule): RED ONLY WHEN SOMETHING BETTER TO SWITCH TO EXISTS: the video plays below the Preferred quality AND this video offers the Preferred quality or higher. A video whose best is below the
+    * preference, or one playing above it, is never red. With Preferred = highest, red means a higher one is offered. A locked site choice only changes the tooltip. */
+   const auto=!hibQualitySite;
+   const glow=(e,offered)=>{
+    const red=hibResRed(r?parseInt(r.text,10):0,offered,hibQualityGlobal);
+    e.style.boxShadow=red?'0 0 6px 2px rgba(255,60,60,.85)':'';e.style.borderColor=red?'#f55':'#555';
+    const L=/^\d+$/.test(hibQualitySite)?hibQualitySite+'p':hibQualitySite;
+    e.title=(red?'Below Preferred quality ('+hibQualityGlobal+'): a better one is in this list. ':'')+(auto?'Auto: closest to Preferred quality ('+hibQualityGlobal+')':'Locked to '+L+(r&&/^\d+$/.test(hibQualitySite)&&parseInt(r.text,10)!==Number(hibQualitySite)?', playing '+r.text:'')+' - pick Auto to unlock');
+   };
    for(const s of document.querySelectorAll('#hibRes,#hibLevel,#hibDashLevel')){
-    glow(s);
-    if(glowOn&&r){const want=parseInt(r.text,10);let best=null,bd=1e9;for(const o of s.options){if(o.dataset.hibAuto||!o.value)continue;const n=Number(String(o.textContent).match(/(\d{3,4})\s*p/i)?.[1]||0);if(n&&Math.abs(n-want)<bd){bd=Math.abs(n-want);best=o;}}if(best&&s.value!==best.value)s.value=best.value;}
+    glow(s,[...s.options].filter(o=>!o.dataset.hibAuto&&o.value).map(o=>hibResHeight(o.textContent)));
+    if(auto&&r){const want=parseInt(r.text,10);let best=null,bd=1e9;for(const o of s.options){if(o.dataset.hibAuto||!o.value)continue;const n=Number(String(o.textContent).match(/(\d{3,4})\s*p/i)?.[1]||0);if(n&&Math.abs(n-want)<bd){bd=Math.abs(n-want);best=o;}}if(best&&s.value!==best.value)s.value=best.value;}
    }
    if(listed||!r){if(el)el.style.display='none';return;}
    if(!el){
@@ -2654,7 +2980,7 @@ window.addEventListener('message',e=>{if(e.source===parent&&e.data&&e.data.bridg
    }
    el.style.display='';
    if(el.textContent!==r.text)el.textContent=r.text;
-   glow(el);el.title=(glowOn?'Auto, only resolution found: ':'Only resolution found: ')+r.title;
+   glow(el,[]);el.title=(auto?'Auto, only resolution found: ':'Only resolution found: ')+r.title;
   }catch(_){}
  };
  for(const ev of ['loadedmetadata','loadeddata','resize','playing'])video.addEventListener(ev,hibResSync);
